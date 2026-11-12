@@ -109,6 +109,245 @@ def test_crosswalk_spot_checks():
 
 
 # =============================================================================
+# Task 2: GISS binary reader, streaming QC and aggregation
+# =============================================================================
+
+def synthetic_binary(path, n_months=30, seed=0):
+    """Small field in the exact GISS format; returns the data written."""
+    rng = np.random.default_rng(seed)
+    d = (0.5 * rng.normal(size=(n_months, 360, 720))).astype("float32")
+    d[:, :20, :] = np.nan                       # never observed near the South Pole
+    d[3, 100:120, 200:260] = np.nan
+    g.write_giss_binary(path, d, first_year=1880)
+    return d
+
+
+def test_giss_binary_roundtrip_and_orientation():
+    """A value placed at 40.25N 105.75W is read back at that lat/lon; 9999 -> NaN; time axis."""
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "syn.250"
+        d = synthetic_binary(p, n_months=30)
+        i, j = int((40.25 + 89.75) / 0.5), int((-105.75 + 179.75) / 0.5)
+        d[7, i, j] = 12.345
+        g.write_giss_binary(p, d, first_year=1880)
+        raw = np.fromfile(p, dtype=g.GISS_RECORD)
+        assert raw["temps"][7][i * 720 + j] == np.float32(12.345)      # row-major, row 0 = south
+        assert (raw["temps"][0][:720] == 9999.0).all()
+        grid = g.GissBinaryGrid(p, 1880)
+        assert grid.n_published == 30 and grid.n_time == 36             # padded to whole years
+        assert grid.years[-1] == 1882 and grid.months[29] == 6
+        assert grid.lat[0] == -89.75 and grid.lat[-1] == 89.75
+        assert grid.lon[0] == -179.75 and grid.lon[-1] == 179.75
+        x = grid.read(0, 36)
+        assert x.shape == (36, 360, 720)
+        assert grid.lat[i] == 40.25 and grid.lon[j] == -105.75 and x[7, i, j] == np.float32(12.345)
+        assert np.isnan(x[:, :20]).all() and np.isnan(x[30:]).all()
+        assert np.array_equal(np.isnan(x[:30]), np.isnan(d))
+        assert grid.attrs["first_title"].startswith("____January_1880")
+
+
+def test_giss_binary_rejects_bad_files():
+    """Wrong length markers, truncated files and a wrong first year are refused."""
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "syn.250"
+        synthetic_binary(p, n_months=5)
+        for bad in ("first_year", "truncated", "marker"):
+            q = Path(tmp) / f"bad_{bad}.250"
+            b = bytearray(p.read_bytes())
+            if bad == "truncated":
+                b = b[:-10]
+            if bad == "marker":
+                b[g.GISS_RECORD.itemsize:g.GISS_RECORD.itemsize + 4] = (5).to_bytes(4, "big")
+            q.write_bytes(bytes(b))
+            try:
+                g.GissBinaryGrid(q, 1881 if bad == "first_year" else 1880)
+            except ValueError:
+                continue
+            raise AssertionError(f"{bad}: not rejected")
+
+
+def _syn_netcdf_grid(tmp):
+    import test_synthetic as ts
+    ts.write_gistemp(Path(tmp) / "syn.nc")
+    return g.read_gistemp(Path(tmp) / "syn.nc", "tempanomaly")
+
+
+def test_streaming_qc_matches_whole_grid_qc():
+    """scan_grid / qc_range_target give the same flags as qc_neighbors / qc_range_cells."""
+    with tempfile.TemporaryDirectory() as tmp:
+        grid = _syn_netcdf_grid(tmp)
+    cfg = g.Config(chunk_months=37)
+    rng = np.random.default_rng(3)
+    target = np.sort(rng.choice(grid.data[0].size, 4000, replace=False))
+    scan = g.scan_grid(grid, target, cfg)
+    _, nb_full = g.qc_neighbors(grid, cfg)
+    _, rg_full = g.qc_range_cells(grid, cfg)
+    nt = grid.n_time
+    assert np.array_equal(scan["nb_flags"], nb_full.reshape(nt, -1)[:, target])
+    rdf, rflags = g.qc_range_target(scan["X"], grid, target, cfg, block=1500)
+    assert np.array_equal(rflags, rg_full.reshape(nt, -1)[:, target])
+    assert len(rdf) == int(rflags.sum())
+    assert np.array_equal(np.isnan(scan["X"]), np.isnan(grid.data.reshape(nt, -1)[:, target]))
+
+
+def test_aggregate_pairs_matches_aggregate():
+    """Streaming bincount aggregation = the v0.1 dense aggregation (values, coverage, flags)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        grid = _syn_netcdf_grid(tmp)
+    rng = np.random.default_rng(5)
+    rows = []
+    for u in range(6):
+        cells = rng.choice(grid.data[0].size, 40, replace=False)
+        rows.append(pd.DataFrame({"unit": u, "cell": np.sort(cells), "w": rng.uniform(0.1, 3, 40)}))
+    w = pd.concat(rows, ignore_index=True)
+    units = pd.DataFrame({"u": np.arange(6)})
+    flags = rng.random(grid.data.shape) < 0.05
+    for mvc in (0.0, 0.5):
+        cfg = g.Config(min_valid_coverage=mvc if mvc else 0.5, chunk_months=50)
+        cfg.min_valid_coverage = mvc
+        old = g.aggregate(grid, units, w, "u", flags, cfg) if mvc else None
+        target = np.unique(w.cell)
+        nt = grid.n_time
+        X = grid.data.reshape(nt, -1)[:, target]
+        new = g.aggregate_pairs(X, flags.reshape(nt, -1)[:, target], w.unit.values,
+                                np.searchsorted(target, w.cell.values), w.w.values, 6, cfg)
+        if old is None:     # mvc = 0: compare with the old code at a tiny threshold
+            cfg.min_valid_coverage = 1e-12
+            old = g.aggregate(grid, units, w, "u", flags, cfg)
+        assert np.array_equal(np.isnan(old["value"]), np.isnan(new["value"])), mvc
+        assert np.nanmax(np.abs(old["value"] - new["value"])) < 1e-9
+        assert np.abs(old["coverage"] - new["coverage"]).max() < 1e-12
+        assert np.abs(old["flag_share"] - new["flag_share"]).max() < 1e-12
+
+
+# =============================================================================
+# Task 3: boundary source, border rule, latitude weights
+# =============================================================================
+
+def test_legacy_weights_equal_read_binary():
+    """legacy_giss row weights = reproduce_giss_fao (read_binary.py) weights, row by row."""
+    import math
+    lat = -89.75 + 0.5 * np.arange(360)
+    w = g.legacy_giss_row_weights(lat)
+    ref = np.array([round(abs(math.cos(0.017453292 * (0.5 * i - 89.5))), 4) for i in range(360)])
+    assert np.array_equal(w, ref)
+    assert w[-1] == 0.0 and w[0] == 0.0087
+    cfg = g.Config(lat_weights="legacy_giss")
+    grid = type("G", (), {"lat": lat, "lon": -179.75 + 0.5 * np.arange(720)})()
+    cw = g.cell_weights(grid, cfg)
+    assert cw.shape == (259200,) and cw[260 * 720 + 5] == ref[260]
+
+
+def _shp_units(tmp, feats, border_rule, lat_weights="exact_area", res=2.0):
+    import test_synthetic as ts
+    base = Path(tmp) / f"L_{border_rule}_{res}"
+    ts.write_shapefile(base, feats)
+    features, _ = g.read_boundaries(str(base.with_suffix(".shp")))
+    lat = np.arange(-90 + res / 2, 90, res)
+    lon = np.arange(-180 + res / 2, 180, res)
+    grid = g.Grid(np.zeros((12, len(lat), len(lon)), "float32"), lat, lon,
+                  np.repeat(2000, 12), np.arange(1, 13), 12, {})
+    cfg = g.Config(border_rule=border_rule, lat_weights=lat_weights, levels=["admin0"])
+    fw = g.compute_feature_weights(features, grid, cfg.subsample, cfg.weights_algorithm)
+    return g.build_units(features, fw, grid, cfg)["admin0"], grid
+
+
+def test_border_rules():
+    """full_cell counts every touched cell in full; area_fraction weights by fraction."""
+    import test_synthetic as ts
+    with tempfile.TemporaryDirectory() as tmp:
+        (ua, wa), grid = _shp_units(tmp, ts.FEATURES, "area_fraction")
+        (uf, wf), _ = _shp_units(tmp, ts.FEATURES, "full_cell")
+    ua, uf = ua.set_index("gaul0_code"), uf.set_index("gaul0_code")
+    area = grid.cell_area_km2.ravel()
+    # grid-aligned boxes (Alpha, Beta, Gamma main island, Epsilon): same cells; a vertex on
+    # a cell edge does not pull in the neighbouring cell
+    assert (uf.n_cells >= ua.n_cells).all()
+    assert uf.loc[1, "n_cells"] == ua.loc[1, "n_cells"] and uf.loc[5, "n_cells"] == ua.loc[5, "n_cells"]
+    assert np.allclose(ua.area_km2_on_grid, uf.area_km2_on_grid)
+    # full_cell weight of each pair is the full cell weight
+    assert np.allclose(wf.w.values, area[wf.cell.values])
+    # triangle (Phi) on the 2-degree grid: 15 touched cells vs 12.5 cells of area
+    assert 1.15 < uf.loc[6, "area_km2_full_cell"] / ua.loc[6, "area_km2_on_grid"] < 1.25
+    assert abs(wf[wf.unit == 6].w.sum() - uf.loc[6, "area_km2_full_cell"]) < 1.0
+    # area_fraction weights are fraction x cell area
+    sub = wa[wa.unit == 6]
+    assert np.allclose(sub.w.values, sub.frac.values * area[sub.cell.values])
+
+
+def test_full_cell_catches_slivers_by_vertex():
+    """A 0.001-degree sliver with a vertex in every cell: no sample point falls inside it,
+    so area_fraction keeps a single fallback cell, but full_cell finds all 12 cells."""
+    xs = np.arange(0.05, 6.0, 0.25)
+    top = [(x, 0.301) for x in xs]
+    ring = [(xs[0], 0.300)] + top + [(xs[-1], 0.300), (xs[0], 0.300)]
+    feats = [(dict(iso3_code="SLV", gaul0_code=9, gaul0_name="Sliver", gaul1_code=91,
+                   gaul1_name="S", continent="T"), [ring])]
+    with tempfile.TemporaryDirectory() as tmp:
+        (ua, _), _ = _shp_units(tmp, feats, "area_fraction", res=0.5)
+        (uf, wf), _ = _shp_units(tmp, feats, "full_cell", res=0.5)
+    assert ua.n_cells.iloc[0] == 1 and ua.weight_method.iloc[0] == "subgrid_fallback"
+    assert uf.n_cells.iloc[0] == 12, uf.n_cells.iloc[0]
+
+
+def write_synthetic_mask(path, seed=1):
+    """Object array of lists of codes (the grid_data.npy layout), incl. shared and no-data codes."""
+    rng = np.random.default_rng(seed)
+    arr = np.empty(259200, dtype=object)
+    for c in range(259200):
+        arr[c] = [np.uint32(0)]
+    def put(i0, i1, j0, j1, code):
+        for i in range(i0, i1):
+            for j in range(j0, j1):
+                arr[i * 720 + j] = [x for x in arr[i * 720 + j] if x != 0] + [np.uint32(code)]
+    put(250, 260, 100, 120, 1)          # Alpha
+    put(255, 265, 118, 130, 2)          # Beta, sharing cells with Alpha
+    put(300, 302, 600, 603, 3)          # Gamma
+    put(358, 360, 0, 720, 4)            # polar row unit (legacy weight 0 in the top row)
+    put(10, 11, 10, 11, 5)              # unit in a never-observed area
+    for c in rng.choice(259200, 50, replace=False):
+        arr[c] = list(arr[c]) + [np.uint32(2147483647)]       # no-data codes are ignored
+    np.save(path, arr, allow_pickle=True)
+
+
+def _run_workflow(tmp, **over):
+    cfg = g.load_config(None, dict(data_dir=str(Path(tmp) / "data"), out_dir=str(Path(tmp) / "out"),
+                                   make_maps=False, **over))
+    return g.run(cfg)
+
+
+def test_giss_mask_full_cell_legacy_reproduces_reproduce_script():
+    """giss_mask + full_cell + legacy_giss monthly values = reproduce_giss_fao.country_months
+    on a synthetic binary (to the 3-decimal rounding of the delivered files)."""
+    import reproduce_giss_fao as rp
+    with tempfile.TemporaryDirectory() as tmp:
+        b, m = Path(tmp) / "syn.250", Path(tmp) / "mask.npy"
+        synthetic_binary(b, n_months=48)
+        write_synthetic_mask(m)
+        rd = _run_workflow(tmp, gistemp_format="giss_binary", gistemp_file=str(b),
+                           boundary_source="giss_mask", giss_mask_file=str(m),
+                           border_rule="full_cell", lat_weights="legacy_giss",
+                           output_start_year=1880, run_label="A_syn")
+        long = pd.read_csv(rd / "temperature_change_admin0_long.csv")
+        grid = rp.load_grid_data(m)
+        cells, kidx, w, codes = rp.build_pairs(grid)
+        ref = rp.country_months(b, cells, kidx, w, len(codes))
+    mon = long[long.period_type == "month"]
+    names = [p for p, _ in g.PERIODS][:12]
+    for k, code in enumerate(codes):
+        sub = mon[mon.gaul2015_code == code]
+        mine = np.full(48, np.nan)
+        t = (sub.year.values - 1880) * 12 + np.array([names.index(p) for p in sub.period], dtype=int)
+        mine[t] = sub.value.values
+        r = np.where(ref[k] == rp.BAD, np.nan, np.round(ref[k], 3))
+        assert np.array_equal(np.isnan(mine), np.isnan(r)), code
+        if np.isfinite(r).any():
+            assert np.nanmax(np.abs(mine - r)) <= 1e-9, code
+    assert set(codes) == {1, 2, 3, 4, 5}
+    assert mon[mon.gaul2015_code == 5].empty            # no data at all -> no rows
+
+
+# =============================================================================
 # Runner
 # =============================================================================
 

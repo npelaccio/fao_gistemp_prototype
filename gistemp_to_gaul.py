@@ -64,6 +64,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import platform
 import shutil
 import struct
@@ -78,6 +79,7 @@ import numpy as np
 import pandas as pd
 
 __version__ = "0.1.0"
+WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
 MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -114,6 +116,15 @@ class Config:
     """All run parameters. Defaults reproduce the standard country-level run."""
 
     # --- Temperature input ----------------------------------------------------
+    gistemp_format: str = "netcdf"       # "netcdf" (public 2-degree file) or "giss_binary"
+                                         # (GISS 0.5-degree mkTsMap file; needs gistemp_file)
+    giss_first_year: int = 1880          # first year of a giss_binary file (January)
+    giss_missing_value: float = 9999.0   # missing-value code of a giss_binary file
+    chunk_months: int = 60               # months read / aggregated at a time
+    qc_cell_scope: str = "auto"          # cells tested by the range / neighbour checks:
+                                         # "target" (cells in some unit), "all" (every
+                                         # cell, v0.1 behaviour; only for small grids),
+                                         # "auto" = all for netcdf, target for giss_binary
     dataset: str = "gistemp250"          # key in DATASETS
     gistemp_url: str | None = None       # overrides the URL of `dataset`
     gistemp_file: str | None = None      # local .nc / .nc.gz; skips download
@@ -121,6 +132,20 @@ class Config:
     max_cache_age_days: float = 7.0      # re-download if cached file is older
 
     # --- Boundary input -------------------------------------------------------
+    boundary_source: str = "shapefile"   # "shapefile" (polygons, e.g. GAUL 2024) or
+                                         # "giss_mask" (GISS grid_data.npy: GAUL 2015 codes
+                                         # present in each 0.5-degree cell; presence only)
+    giss_mask_file: str | None = None    # path of grid_data.npy (boundary_source giss_mask)
+    giss_mask_names_csv: str | None = None   # optional GAUL 2015 names (ADM0_CODE, ADM0_NAME, ...)
+    giss_mask_names_encoding: str = "latin-1"
+    giss_mask_max_code: int = 214748     # valid mask codes: 0 < code < this
+    border_rule: str = "area_fraction"   # "area_fraction": cell weight x fraction inside;
+                                         # "full_cell": every cell touching a unit counts in
+                                         # full (GISS rule); with a shapefile, a cell touches
+                                         # a unit if its fraction > 0 or it holds a vertex
+    lat_weights: str = "exact_area"      # "exact_area": spherical cell area; "legacy_giss":
+                                         # round(|cos(0.017453292 (lat_centre + 0.25))|, 4),
+                                         # the read_binary.py row weight (0.5-degree grid)
     boundaries: str = "data/GAUL_2024_L1.shp"
     boundary_encoding: str | None = None  # None: read from .cpg, else UTF-8
     admin0_code_field: str = "gaul0_code"
@@ -141,6 +166,8 @@ class Config:
 
     # --- Area weights -----------------------------------------------------------
     subsample: int = 10                  # sub-points per cell side (10 -> 0.2 deg)
+    weights_algorithm: str = "scanline"  # "scanline" (fast) or "point_in_polygon" (v0.1);
+                                         # same sample points, same result
 
     # --- Statistics -------------------------------------------------------------
     baseline_start: int = 1951
@@ -179,8 +206,25 @@ def load_config(path: str | None, overrides: dict) -> Config:
     if unknown:
         raise ValueError(f"Unknown configuration keys: {sorted(unknown)}")
     cfg = Config(**values)
+    apply_source_defaults(cfg)
     validate_config(cfg)
     return cfg
+
+
+def apply_source_defaults(cfg: Config) -> None:
+    """With boundary_source giss_mask the units are GAUL 2015 codes: report them in
+    columns gaul2015_code / gaul2015_name unless the user chose other names."""
+    if cfg.boundary_source == "giss_mask":
+        if cfg.admin0_code_field == "gaul0_code":
+            cfg.admin0_code_field = "gaul2015_code"
+        if cfg.admin0_name_field == "gaul0_name":
+            cfg.admin0_name_field = "gaul2015_name"
+        if cfg.iso3_field == "iso3_code":
+            cfg.iso3_field = None
+        if cfg.extra_admin0_fields == ["continent"]:
+            cfg.extra_admin0_fields = []
+        if cfg.admin1_code_field == "gaul1_code":
+            cfg.admin1_code_field = None
 
 
 def validate_config(cfg: Config) -> None:
@@ -201,6 +245,27 @@ def validate_config(cfg: Config) -> None:
         raise ValueError("annual_min_months must be between 1 and 12")
     if cfg.subsample < 2:
         raise ValueError("subsample must be >= 2")
+    choices = {"boundary_source": ("shapefile", "giss_mask"),
+               "border_rule": ("area_fraction", "full_cell"),
+               "lat_weights": ("exact_area", "legacy_giss"),
+               "gistemp_format": ("netcdf", "giss_binary"),
+               "qc_cell_scope": ("auto", "target", "all"),
+               "weights_algorithm": ("scanline", "point_in_polygon")}
+    for name, ok in choices.items():
+        if getattr(cfg, name) not in ok:
+            raise ValueError(f"{name} must be one of {ok}, got {getattr(cfg, name)!r}")
+    if cfg.gistemp_format == "giss_binary" and not cfg.gistemp_file:
+        raise ValueError("gistemp_format giss_binary needs gistemp_file (path of the binary)")
+    if cfg.chunk_months < 1:
+        raise ValueError("chunk_months must be >= 1")
+    if cfg.boundary_source == "giss_mask":
+        if not cfg.giss_mask_file:
+            raise ValueError("boundary_source giss_mask needs giss_mask_file")
+        if cfg.border_rule != "full_cell":
+            raise ValueError("boundary_source giss_mask records presence only: "
+                             "set border_rule to full_cell")
+        if cfg.levels != ["admin0"]:
+            raise ValueError("boundary_source giss_mask provides admin0 units only")
 
 
 # =============================================================================
@@ -454,6 +519,123 @@ def standardise_grid(data, lat, lon, years, months, attrs) -> Grid:
     all_years = np.repeat(np.arange(years[0], years[-1] + 1), 12)
     all_months = np.tile(np.arange(1, 13), n_years)
     return Grid(full, lat, lon, all_years, all_months, int(idx[-1] + 1), attrs)
+
+
+def _grid_read(self, t0: int, t1: int) -> np.ndarray:
+    """Months t0..t1-1 as float32 (t, n_lat, n_lon), NaN = missing (in-memory grid)."""
+    return self.data[t0:t1]
+
+
+Grid.read = _grid_read
+Grid.n_time = property(lambda self: len(self.years))
+
+
+# --- GISS 0.5-degree binary (mkTsMap output used for the FAO deliveries) --------
+GISS_NLAT, GISS_NLON = 360, 720
+GISS_RECORD = np.dtype([("len1", ">i4"), ("title", "S80"),
+                        ("temps", ">f4", (GISS_NLAT * GISS_NLON,)), ("len2", ">i4")])
+_MONTHS_LONG = ["january", "february", "march", "april", "may", "june", "july",
+                "august", "september", "october", "november", "december"]
+
+
+def parse_giss_title(title: bytes) -> tuple[int, int] | None:
+    """(year, month) from a title like '____January_1880_____ Tsurf(...) Anomaly ...'."""
+    import re
+    m = re.search(r"([A-Za-z]+)_+(\d{4})", title.decode("latin-1"))
+    if not m or m.group(1).lower() not in _MONTHS_LONG:
+        return None
+    return int(m.group(2)), _MONTHS_LONG.index(m.group(1).lower()) + 1
+
+
+class GissBinaryGrid:
+    """
+    The GISS 0.5-degree monthly anomaly file (Fortran unformatted sequential,
+    big-endian; one record per month = int32 length | 80-byte title |
+    360 x 720 float32 | int32 length). Row 0 is the southernmost band, column 0
+    starts at 180W. 9999.0 = missing.
+
+    The file is memory-mapped and never loaded whole: read(t0, t1) returns only the
+    requested months. The time axis is derived from the record count (starting in
+    January of first_year) and padded with missing months to whole calendar years,
+    like Grid. Same metadata attributes as Grid, so the rest of the workflow can use
+    either.
+    """
+
+    def __init__(self, path, first_year: int = 1880, missing: float = 9999.0):
+        self.path = Path(path)
+        size = self.path.stat().st_size
+        if size % GISS_RECORD.itemsize:
+            raise ValueError(f"{path}: size {size} is not a multiple of the record size "
+                             f"{GISS_RECORD.itemsize}; not a GISS 0.5-degree binary")
+        self._mm = np.memmap(self.path, dtype=GISS_RECORD, mode="r")
+        n = len(self._mm)
+        if n == 0:
+            raise ValueError(f"{path} is empty")
+        expect = GISS_RECORD.itemsize - 8
+        l1, l2 = np.asarray(self._mm["len1"]), np.asarray(self._mm["len2"])
+        bad = np.flatnonzero((l1 != expect) | (l2 != expect))
+        if bad.size:
+            raise ValueError(f"{path}: {bad.size} records with wrong length markers "
+                             f"(first at record {bad[0]}); expected {expect}")
+        self.missing = float(missing)
+        self.first_year = int(first_year)
+        t_first, t_last = bytes(self._mm[0]["title"]), bytes(self._mm[n - 1]["title"])
+        p_first, p_last = parse_giss_title(t_first), parse_giss_title(t_last)
+        exp_last = (first_year + (n - 1) // 12, (n - 1) % 12 + 1)
+        notes = []
+        if p_first is None or p_last is None:
+            notes.append("could not parse month names from titles")
+        else:
+            if p_first != (first_year, 1):
+                raise ValueError(f"first record is {p_first}, expected January {first_year} "
+                                 "(set giss_first_year)")
+            if p_last != exp_last:
+                raise ValueError(f"last record title says {p_last} but the record count "
+                                 f"implies {exp_last}")
+        for msg in notes:
+            LOG.warning("GISS binary: %s", msg)
+        self.n_published = n
+        n_years = -(-n // 12)
+        self.years = np.repeat(np.arange(first_year, first_year + n_years), 12)
+        self.months = np.tile(np.arange(1, 13), n_years)
+        self.lat = -89.75 + 0.5 * np.arange(GISS_NLAT)
+        self.lon = -179.75 + 0.5 * np.arange(GISS_NLON)
+        self.data = None
+        self.attrs = {"reader": "giss_binary", "n_records": n,
+                      "record_bytes": GISS_RECORD.itemsize,
+                      "first_title": t_first.decode("latin-1").strip(),
+                      "last_title": t_last.decode("latin-1").strip(),
+                      "missing_value": self.missing, "n_internal_time_gaps": 0}
+
+    n_time = property(lambda self: len(self.years))
+    lat_edges = property(lambda self: centres_to_edges(self.lat))
+    lon_edges = property(lambda self: centres_to_edges(self.lon))
+    cell_area_km2 = property(lambda self: cell_area_km2(self.lat_edges, self.lon_edges))
+
+    def read(self, t0: int, t1: int) -> np.ndarray:
+        t1 = min(t1, self.n_time)
+        out = np.full((t1 - t0, GISS_NLAT, GISS_NLON), np.nan, dtype="float32")
+        p1 = min(t1, self.n_published)
+        if p1 > t0:
+            block = np.asarray(self._mm["temps"][t0:p1]).astype("float32")
+            block[block == self.missing] = np.nan
+            out[:p1 - t0] = block.reshape(p1 - t0, GISS_NLAT, GISS_NLON)
+        return out
+
+
+def write_giss_binary(path, data, first_year: int = 1880, missing: float = 9999.0):
+    """Write (n_months, 360, 720) anomalies (NaN = missing) in the GISS binary format
+    (used by the tests; the operational files come from GISS)."""
+    data = np.asarray(data, dtype="float32")
+    rec = np.zeros(len(data), dtype=GISS_RECORD)
+    rec["len1"] = rec["len2"] = GISS_RECORD.itemsize - 8
+    for t in range(len(data)):
+        y, m = first_year + t // 12, t % 12
+        name = _MONTHS_LONG[m].capitalize()
+        rec["title"][t] = (f"{'_' * (11 - len(name))}{name}_{y}_____________ "
+                           "Tsurf(test) Anomaly vs 1951-1980").ljust(80).encode()
+        rec["temps"][t] = np.where(np.isnan(data[t]), missing, data[t]).ravel()
+    rec.tofile(path)
 
 
 # =============================================================================
@@ -786,15 +968,21 @@ def feature_cell_fractions_scanline(rings, lat_edges, lon_edges, n_sub):
     return _subgrid_fallback(rings, lat_edges, lon_edges)
 
 
-def feature_vertex_cells(rings, lat_edges, lon_edges):
-    """(lat_index, lon_index) of every grid cell that contains a vertex of the feature."""
+def feature_vertex_cells(rings, lat_edges, lon_edges, tol: float = 1e-9):
+    """
+    (lat_index, lon_index) of every grid cell with a polygon vertex strictly inside it.
+    Vertices lying on a cell edge are ignored: they touch two cells but the polygon may
+    extend into only one of them (that cell then has a fraction > 0 anyway).
+    """
     if not rings:
         return np.array([], int), np.array([], int)
     v = np.vstack(rings)
     nlat, nlon = len(lat_edges) - 1, len(lon_edges) - 1
     i = np.clip(np.searchsorted(lat_edges, v[:, 1], "right") - 1, 0, nlat - 1)
     j = np.clip(np.searchsorted(lon_edges, v[:, 0], "right") - 1, 0, nlon - 1)
-    flat = np.unique(i * nlon + j)
+    on_edge = ((np.abs(v[:, 1] - lat_edges[i]) < tol) | (np.abs(v[:, 1] - lat_edges[i + 1]) < tol) |
+               (np.abs(v[:, 0] - lon_edges[j]) < tol) | (np.abs(v[:, 0] - lon_edges[j + 1]) < tol))
+    flat = np.unique(i[~on_edge] * nlon + j[~on_edge])
     return flat // nlon, flat % nlon
 
 
@@ -811,18 +999,30 @@ def _subgrid_fallback(rings, lat_edges, lon_edges):
     return np.array([i]), np.array([j]), np.array([f]), "subgrid_fallback"
 
 
-def compute_feature_weights(features, grid: Grid, n_sub: int) -> pd.DataFrame:
+def compute_feature_weights(features, grid: Grid, n_sub: int,
+                            algorithm: str = "scanline") -> pd.DataFrame:
     """Area-fraction table for all features: feature, lat_idx, lon_idx, frac, method."""
     rows, t0 = [], time.time()
     le, oe = grid.lat_edges, grid.lon_edges
+    fn = feature_cell_fractions_scanline if algorithm == "scanline" else feature_cell_fractions
     for k, feat in enumerate(features):
-        ii, jj, ff, method = feature_cell_fractions(feat.rings, le, oe, n_sub)
+        ii, jj, ff, method = fn(feat.rings, le, oe, n_sub)
         if method == "empty":
             rows.append(pd.DataFrame({"feature": [k], "lat_idx": [-1], "lon_idx": [-1],
-                                      "frac": [0.0], "method": [method]}))
+                                      "frac": [0.0], "method": [method], "vertex": [False]}))
             continue
-        rows.append(pd.DataFrame({"feature": k, "lat_idx": ii, "lon_idx": jj,
-                                  "frac": ff, "method": method}))
+        # Cells holding a vertex of the feature (used by border_rule full_cell, so thin
+        # slivers that contain no sample point are not missed).
+        vi, vj = feature_vertex_cells(feat.rings, le, oe)
+        nlon = len(oe) - 1
+        has_v = np.isin(ii * nlon + jj, vi * nlon + vj)
+        extra = ~np.isin(vi * nlon + vj, ii * nlon + jj)
+        rows.append(pd.DataFrame({"feature": k,
+                                  "lat_idx": np.concatenate([ii, vi[extra]]),
+                                  "lon_idx": np.concatenate([jj, vj[extra]]),
+                                  "frac": np.concatenate([ff, np.zeros(extra.sum())]),
+                                  "method": method,
+                                  "vertex": np.concatenate([has_v, np.ones(extra.sum(), bool)])}))
         if (k + 1) % 500 == 0:
             LOG.info("  weights: %d / %d features (%.0f s)", k + 1, len(features), time.time() - t0)
     return pd.concat(rows, ignore_index=True)
@@ -831,14 +1031,15 @@ def compute_feature_weights(features, grid: Grid, n_sub: int) -> pd.DataFrame:
 def get_feature_weights(features, grid, cfg: Config, boundary_sha: str) -> pd.DataFrame:
     """Load cached weights if the boundary file, grid and settings are unchanged."""
     key = hashlib.sha256(json.dumps([boundary_sha, grid.lat.tolist(), grid.lon.tolist(),
-                                     cfg.subsample, __version__]).encode()).hexdigest()[:16]
+                                     cfg.subsample, cfg.weights_algorithm, WEIGHTS_VERSION]
+                                    ).encode()).hexdigest()[:16]
     cache = Path(cfg.data_dir) / "weights_cache" / f"weights_{key}.csv.gz"
     if cache.exists():
         LOG.info("Using cached area weights %s", cache.name)
         return pd.read_csv(cache)
     LOG.info("Computing area weights for %d features (sub-sampling %dx%d)...",
              len(features), cfg.subsample, cfg.subsample)
-    w = compute_feature_weights(features, grid, cfg.subsample)
+    w = compute_feature_weights(features, grid, cfg.subsample, cfg.weights_algorithm)
     cache.parent.mkdir(parents=True, exist_ok=True)
     w.to_csv(cache, index=False)
     return w
@@ -847,6 +1048,82 @@ def get_feature_weights(features, grid, cfg: Config, boundary_sha: str) -> pd.Da
 # =============================================================================
 # 7. UNITS (admin-0 / admin-1) AND THEIR WEIGHTS
 # =============================================================================
+
+def legacy_giss_row_weights(lat: np.ndarray) -> np.ndarray:
+    """
+    Row weights of read_binary.py: round(|cos(0.017453292 * (0.5 i - 89.5))|, 4) for row i
+    of the 0.5-degree grid, i.e. the cosine at the cell centre + 0.25 degrees (so the
+    northernmost row gets weight 0). Expressed via the centre latitude so it applies to
+    the grid actually used; on the 0.5-degree grid it is exactly the GISS formula.
+    """
+    return np.array([round(abs(math.cos(0.017453292 * (float(c) + 0.25))), 4) for c in lat])
+
+
+def cell_weights(grid, cfg: Config) -> np.ndarray:
+    """Flat (n_lat * n_lon) weight of every grid cell for cfg.lat_weights."""
+    nlon = len(grid.lon)
+    if cfg.lat_weights == "legacy_giss":
+        return np.repeat(legacy_giss_row_weights(grid.lat), nlon)
+    return grid.cell_area_km2.ravel()
+
+
+def build_units_from_mask(grid, cfg: Config) -> tuple[dict, dict]:
+    """
+    Units from the GISS country mask (grid_data.npy): one unit per valid GAUL 2015 code;
+    a cell belongs (in full) to every code listed for it. Returns
+    ({"admin0": (units, weights)}, mask statistics for the QC report).
+    The mask is read only through reproduce_giss_fao.load_grid_data (restricted unpickler).
+    """
+    from reproduce_giss_fao import load_grid_data
+    nlat, nlon = len(grid.lat), len(grid.lon)
+    if (nlat, nlon) != (GISS_NLAT, GISS_NLON):
+        raise ValueError(f"giss_mask is defined on the 0.5-degree grid (360 x 720); "
+                         f"the temperature grid is {nlat} x {nlon}")
+    arr = load_grid_data(cfg.giss_mask_file)
+    cells, codes, n_invalid = [], [], 0
+    for c, entry in enumerate(arr):
+        for code in entry:
+            code = int(code)
+            if code != 0 and code < cfg.giss_mask_max_code:
+                cells.append(c)
+                codes.append(code)
+            elif code != 0:
+                n_invalid += 1
+    cells, codes = np.asarray(cells, np.int64), np.asarray(codes, np.int64)
+    area = grid.cell_area_km2.ravel()
+    w = pd.DataFrame({"unit": codes, "cell": cells}).sort_values(["unit", "cell"], kind="stable")
+    w["frac"] = 1.0
+    w["w"] = cell_weights(grid, cfg)[w["cell"].values]
+    w["area_km2"] = np.nan
+    w["cell_area_km2"] = area[w["cell"].values]
+    w = w.reset_index(drop=True)
+    n_per_cell = np.bincount(cells, minlength=nlat * nlon)
+    key, name = cfg.admin0_code_field, cfg.admin0_name_field
+    units = pd.DataFrame({key: np.unique(codes)})
+    if cfg.giss_mask_names_csv:
+        nm = pd.read_csv(cfg.giss_mask_names_csv, encoding=cfg.giss_mask_names_encoding)
+        nm = nm.drop_duplicates("ADM0_CODE").set_index("ADM0_CODE")
+        units[name] = units[key].map(nm["ADM0_NAME"])
+        for col, src in (("gaul2015_status", "STATUS"), ("gaul2015_disputed", "DISP_AREA")):
+            if src in nm:
+                units[col] = units[key].map(nm[src])
+    g_ = w.groupby("unit")
+    units["n_features"] = 0
+    units["n_cells"] = g_.size().reindex(units[key]).values
+    units["n_shared_cells"] = (w.assign(sh=n_per_cell[w["cell"].values] > 1).groupby("unit")["sh"]
+                               .sum().reindex(units[key]).values)
+    units["area_km2_on_grid"] = np.nan
+    units["area_km2_full_cell"] = g_["cell_area_km2"].sum().reindex(units[key]).round(1).values
+    units["weight_method"] = "giss_mask"
+    stats = {"path": str(cfg.giss_mask_file), "n_codes": int(len(units)),
+             "n_cells_with_a_code": int((n_per_cell > 0).sum()),
+             "n_cells_shared": int((n_per_cell > 1).sum()),
+             "max_codes_per_cell": int(n_per_cell.max()),
+             "n_invalid_code_entries": int(n_invalid)}
+    LOG.info("  mask: %d codes, %d cells, %d shared cells", stats["n_codes"],
+             stats["n_cells_with_a_code"], stats["n_cells_shared"])
+    return {"admin0": (units, w)}, stats
+
 
 def build_units(features, fw: pd.DataFrame, grid: Grid, cfg: Config) -> dict:
     """
@@ -864,7 +1141,10 @@ def build_units(features, fw: pd.DataFrame, grid: Grid, cfg: Config) -> dict:
     if cfg.exclude_iso3 and cfg.iso3_field:
         attrs = attrs[~attrs[cfg.iso3_field].isin(cfg.exclude_iso3)]
     area = grid.cell_area_km2.ravel()
+    cellw = cell_weights(grid, cfg)
     fw = fw[fw["lat_idx"] >= 0].copy()
+    if "vertex" not in fw:
+        fw["vertex"] = False
     fw["cell"] = fw["lat_idx"] * len(grid.lon) + fw["lon_idx"]
     out = {}
     for level in cfg.levels:
@@ -878,16 +1158,27 @@ def build_units(features, fw: pd.DataFrame, grid: Grid, cfg: Config) -> dict:
                     cfg.admin0_name_field, cfg.iso3_field]
         cols = [c for c in dict.fromkeys(cols) if c and c in attrs.columns]
         m = fw.merge(attrs[["feature", key]], on="feature")
-        w = (m.groupby([key, "cell"], as_index=False)["frac"].sum()
+        w = (m.groupby([key, "cell"], as_index=False).agg(frac=("frac", "sum"), vertex=("vertex", "max"))
              .rename(columns={key: "unit"}))
-        w["w"] = w["frac"] * area[w["cell"].values]
+        w["frac"] = w["frac"].clip(upper=1.0) if cfg.border_rule == "full_cell" else w["frac"]
+        if cfg.border_rule == "full_cell":
+            w = w[(w["frac"] > 0) | w["vertex"]].copy()
+            w["w"] = cellw[w["cell"].values]
+        else:
+            w = w[w["frac"] > 0].copy()
+            w["w"] = w["frac"] * cellw[w["cell"].values]
+        w["area_km2"] = w["frac"] * area[w["cell"].values]
+        w["cell_area_km2"] = area[w["cell"].values]
+        w = w.drop(columns="vertex").reset_index(drop=True)
         meth = m.groupby(key)["method"].agg(lambda s: "subgrid_fallback"
                                             if (s == "subgrid_fallback").all() else "area_fraction")
         units = attrs.groupby(key, as_index=False)[cols[1:]].first() if len(cols) > 1 \
             else attrs[[key]].drop_duplicates()
         units["n_features"] = attrs.groupby(key).size().reindex(units[key]).values
         units["n_cells"] = w.groupby("unit").size().reindex(units[key]).fillna(0).astype(int).values
-        units["area_km2_on_grid"] = w.groupby("unit")["w"].sum().reindex(units[key]).fillna(0).round(1).values
+        units["area_km2_on_grid"] = w.groupby("unit")["area_km2"].sum().reindex(units[key]).fillna(0).round(1).values
+        units["area_km2_full_cell"] = (w.groupby("unit")["cell_area_km2"].sum()
+                                       .reindex(units[key]).fillna(0).round(1).values)
         units["weight_method"] = meth.reindex(units[key]).fillna("empty").values
         if level == "admin0" and cfg.crosswalk_csv:
             cw = pd.read_csv(cfg.crosswalk_csv)
@@ -1104,6 +1395,185 @@ def qc_neighbors(grid: Grid, cfg: Config, chunk: int = 120) -> tuple[pd.DataFram
     return df, flags
 
 
+# --- Streaming versions: work on the "target" cells only, read in time chunks ------
+# Used for every grid (in memory or memory-mapped). Same definitions as the
+# whole-grid functions above (qc_range_cells, qc_neighbors, qc_missing_grid,
+# aggregate); only the set of cells that are tested and stored differs.
+
+def neighbour_index(target: np.ndarray, nlat: int, nlon: int) -> np.ndarray:
+    """(n_target, 8) flat indices of the 8 neighbours (-1 beyond the poles; longitude wraps)."""
+    i, j = target // nlon, target % nlon
+    out = np.full((len(target), 8), -1, dtype=np.int64)
+    k = 0
+    for di in (-1, 0, 1):
+        for dj in (-1, 0, 1):
+            if (di, dj) == (0, 0):
+                continue
+            ii, jj = i + di, (j + dj) % nlon
+            ok = (ii >= 0) & (ii < nlat)
+            out[ok, k] = ii[ok] * nlon + jj[ok]
+            k += 1
+    return out
+
+
+def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None = None) -> dict:
+    """
+    One pass over the grid in chunks of cfg.chunk_months months. Returns
+      X        : float32 (n_time, n_target) values of the target cells (NaN = missing)
+      nb_flags : bool (n_time, n_target) neighbour-check flags
+      nb_df    : table of neighbour flags (same columns as qc_neighbors)
+      missing  : per-month missing-data table (same columns as qc_missing_grid), over
+                 the cells of target that belong to a unit (in_units; default: all)
+      structure: qc_structure-like summary over all cells
+    Only X (target cells) is kept in memory, never the whole grid.
+    """
+    if in_units is None:
+        in_units = np.ones(len(target), dtype=bool)
+    n_unit_cells = int(in_units.sum())
+    nt, nlat, nlon = grid.n_time, len(grid.lat), len(grid.lon)
+    nbi = neighbour_index(target, nlat, nlon)
+    nb_missing = nbi < 0
+    nbi = np.where(nb_missing, 0, nbi)
+    X = np.full((nt, len(target)), np.nan, dtype="float32")
+    nb_flags = np.zeros((nt, len(target)), dtype=bool)
+    rows, n_valid_t, n_valid_all = [], [], []
+    vmin, vmax, n_impl = np.inf, -np.inf, 0
+    ti_, tj_ = target // nlon, target % nlon
+    thr, need = cfg.qc_neighbor_threshold_c, cfg.qc_neighbor_min_valid
+    for t0 in range(0, grid.n_published, cfg.chunk_months):
+        t1 = min(t0 + cfg.chunk_months, grid.n_published)
+        d = grid.read(t0, t1).reshape(t1 - t0, -1)
+        ok_all = ~np.isnan(d)
+        n_valid_all.append(ok_all.sum(axis=1))
+        if ok_all.any():
+            vmin, vmax = min(vmin, float(np.nanmin(d))), max(vmax, float(np.nanmax(d)))
+            n_impl += int((np.abs(d[ok_all]) > cfg.qc_abs_plausible_c).sum())
+        x = d[:, target]
+        X[t0:t1] = x
+        n_valid_t.append((~np.isnan(x[:, in_units])).sum(axis=1))
+        nb = d[:, nbi]                                   # (t, n_target, 8)
+        nb[:, nb_missing] = np.nan
+        nb.sort(axis=2)                                  # NaNs sort last
+        nvalid = (~np.isnan(nb)).sum(axis=2)
+        lo = np.take_along_axis(nb, np.clip((nvalid - 1) // 2, 0, 7)[..., None], axis=2)[..., 0]
+        hi = np.take_along_axis(nb, np.clip(nvalid // 2, 0, 7)[..., None], axis=2)[..., 0]
+        med = np.where(nvalid > 0, (lo + hi) / 2, np.nan).astype("float32")
+        diff = x - med
+        f = (~np.isnan(x)) & (nvalid >= need) & (np.abs(np.nan_to_num(diff)) > thr)
+        nb_flags[t0:t1] = f
+        ti, ci = np.nonzero(f)
+        if ti.size:
+            rows.append(pd.DataFrame({
+                "year": grid.years[t0 + ti], "month": grid.months[t0 + ti],
+                "lat": grid.lat[ti_[ci]], "lon": grid.lon[tj_[ci]],
+                "value": x[ti, ci].round(3), "neighbour_median": med[ti, ci].round(3),
+                "difference_c": diff[ti, ci].round(3), "n_valid_neighbours": nvalid[ti, ci]}))
+    nb_df = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
+        columns=["year", "month", "lat", "lon", "value", "neighbour_median",
+                 "difference_c", "n_valid_neighbours"])
+    npub = grid.n_published
+    miss = pd.DataFrame({"year": grid.years[:npub], "month": grid.months[:npub],
+                         "n_target_cells": n_unit_cells,
+                         "n_valid_target_cells": np.concatenate(n_valid_t),
+                         "n_valid_all_cells": np.concatenate(n_valid_all)})
+    miss["share_valid_target"] = (miss["n_valid_target_cells"] / max(n_unit_cells, 1)).round(4)
+    last = npub - 1
+    structure = {
+        "grid_shape": [nlat, nlon],
+        "resolution_deg": [float(grid.lat[1] - grid.lat[0]), float(grid.lon[1] - grid.lon[0])],
+        "first_month": f"{grid.years[0]}-{grid.months[0]:02d}",
+        "last_published_month": f"{grid.years[last]}-{grid.months[last]:02d}",
+        "internal_time_gaps": grid.attrs.get("n_internal_time_gaps", 0),
+        "n_values_abs_gt_plausible": n_impl,
+        "min_value": vmin, "max_value": vmax,
+        "n_qc_cells": int(len(target)),
+    }
+    return {"X": X, "nb_flags": nb_flags, "nb_df": nb_df, "missing": miss, "structure": structure}
+
+
+def missing_summary(miss: pd.DataFrame, cfg: Config) -> dict:
+    latest = float(miss["share_valid_target"].iloc[-1])
+    ref = float(miss["share_valid_target"].iloc[-13:-1].median()) if len(miss) > 13 else latest
+    return {"latest_share_valid_target": latest, "prior12_median_share_valid_target": ref,
+            "latest_month_incomplete": bool(ref - latest > cfg.qc_latest_drop_tol)}
+
+
+def qc_range_target(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
+                    block: int = 20000) -> tuple[pd.DataFrame, np.ndarray]:
+    """qc_range_cells on the target cells only, processed in blocks of cells."""
+    nt, n = X.shape
+    n_y = nt // 12
+    nlon = len(grid.lon)
+    flags = np.zeros((nt, n), dtype=bool)
+    rows = []
+    for c0 in range(0, n, block):
+        c1 = min(c0 + block, n)
+        d = X[:, c0:c1].reshape(n_y, 12, c1 - c0)
+        cnt = (~np.isnan(d)).sum(axis=0)
+        s = np.sort(d, axis=0)
+        take = lambda k: np.take_along_axis(s, np.clip(k, 0, n_y - 1)[None], axis=0)[0]
+        mx1, mx2, mn1, mn2 = take(cnt - 1), take(cnt - 2), s[0], s[1]
+        ok = cnt >= cfg.qc_range_min_years + 1
+        with np.errstate(invalid="ignore"):
+            hi = ok & (d == mx1) & (mx1 - mx2 > cfg.qc_range_margin_c)
+            lo = ok & (d == mn1) & (mn2 - mn1 > cfg.qc_range_margin_c)
+        flags[:, c0:c1] = (hi | lo).reshape(nt, c1 - c0)
+        yi, mi, ci = np.nonzero(hi | lo)
+        if yi.size:
+            cell = target[c0 + ci]
+            rows.append(pd.DataFrame({
+                "year": grid.years[0] + yi, "month": mi + 1,
+                "lat": grid.lat[cell // nlon], "lon": grid.lon[cell % nlon],
+                "value": d[yi, mi, ci].round(3),
+                "direction": np.where(hi[yi, mi, ci], "above_max", "below_min"),
+                "other_values_bound": np.where(hi[yi, mi, ci], mx2[mi, ci], mn2[mi, ci]).round(3)}))
+    cols = ["year", "month", "lat", "lon", "value", "direction", "other_values_bound", "exceedance_c"]
+    if not rows:
+        return pd.DataFrame(columns=cols), flags
+    df = pd.concat(rows, ignore_index=True)
+    df["exceedance_c"] = (df["value"] - df["other_values_bound"]).abs().round(3)
+    df = df.sort_values(["year", "month", "lat", "lon"]).reset_index(drop=True)
+    return df, flags
+
+
+def aggregate_pairs(X: np.ndarray, flags: np.ndarray, pu: np.ndarray, pt: np.ndarray,
+                    pw: np.ndarray, n_units: int, cfg: Config) -> dict:
+    """
+    Weighted mean per unit and month from flat (unit, target cell, weight) pairs,
+    using valid cells only (np.bincount per month, as in reproduce_giss_fao.py):
+
+        value(u, t)    = sum_c w_uc x_ct / sum_c w_uc   (c with data at t)
+        coverage(u, t) = sum_c w_uc [x_ct valid] / sum_c w_uc
+
+    A value is kept whenever coverage > 0 (any data) if min_valid_coverage is 0,
+    otherwise only when coverage >= min_valid_coverage. flag_share = share of the
+    valid weight coming from QC-flagged cells.
+    """
+    nt = X.shape[0]
+    val = np.full((n_units, nt), np.nan)
+    cov = np.zeros((n_units, nt))
+    share = np.zeros((n_units, nt))
+    tot = np.bincount(pu, weights=pw, minlength=n_units)
+    has_w = tot > 0
+    for t0 in range(0, nt, cfg.chunk_months):
+        t1 = min(t0 + cfg.chunk_months, nt)
+        V = X[t0:t1][:, pt].astype(np.float64)
+        OK = ~np.isnan(V)
+        F = flags[t0:t1][:, pt] & OK
+        for k in range(t1 - t0):
+            ok = OK[k]
+            num = np.bincount(pu[ok], weights=V[k][ok] * pw[ok], minlength=n_units)
+            den = np.bincount(pu[ok], weights=pw[ok], minlength=n_units)
+            fden = np.bincount(pu[F[k]], weights=pw[F[k]], minlength=n_units)
+            has = den > 0
+            val[has, t0 + k] = num[has] / den[has]
+            cov[has_w, t0 + k] = den[has_w] / tot[has_w]
+            share[has, t0 + k] = fden[has] / den[has]
+    if cfg.min_valid_coverage > 0:
+        val[cov < cfg.min_valid_coverage] = np.nan
+    return {"value": val, "coverage": cov, "flag_share": share}
+
+
 def qc_unit_range(p: np.ndarray, cfg: Config) -> np.ndarray:
     """Leave-one-out historical range check on unit series, (unit, year, period)."""
     n_y = p.shape[1]
@@ -1191,8 +1661,8 @@ def build_long_table(units, key, p_val, p_cov, p_flag, p_range, sub_units,
         "value": p_val[ui, yi, pi].round(3), "coverage": p_cov[ui, yi, pi].round(3),
         "qc_flags": flags,
     })
-    lookup = units.drop(columns=["n_features", "n_cells", "area_km2_on_grid", "weight_method"],
-                        errors="ignore")
+    lookup = units.drop(columns=["n_features", "n_cells", "n_shared_cells", "area_km2_on_grid",
+                                 "area_km2_full_cell", "weight_method"], errors="ignore")
     return lookup.merge(df, on=key, how="right")
 
 
@@ -1239,11 +1709,14 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
     from matplotlib import cm, colors as mcolors
 
     key0 = cfg.admin0_code_field
+    if not features:
+        LOG.info("No polygons (boundary_source %s): boundary and value maps skipped",
+                 cfg.boundary_source)
     codes = [f.attrs.get(key0) for f in features]
     uniq = sorted({c for c in codes if c is not None}, key=str)
     pal = plt.get_cmap("tab20")
     col_of = {c: pal((i * 7) % 20) for i, c in enumerate(uniq)}
-    if "admin0" in level_units:
+    if "admin0" in level_units and features:
         # Greedy colouring so that neighbouring countries (sharing a grid cell
         # or touching cells) never get the same colour.
         w0 = level_units["admin0"][1]
@@ -1263,12 +1736,13 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
         for u in sorted(nbrs, key=lambda x: -len(nbrs[x])):
             used = {col_of[v] for v in nbrs[u] if v in col_of}
             col_of[u] = next((c for c in colours if c not in used), colours[0])
-    map_features(features, [col_of.get(c, "0.8") for c in codes],
-                 f"Boundaries: {Path(cfg.boundaries).name} ({len(uniq)} admin-0 units, "
-                 f"{len(features)} features; colours distinguish countries)",
-                 run_dir / "map_boundaries_admin0.png")
+    if features:
+        map_features(features, [col_of.get(c, "0.8") for c in codes],
+                     f"Boundaries: {Path(cfg.boundaries).name} ({len(uniq)} admin-0 units, "
+                     f"{len(features)} features; colours distinguish countries)",
+                     run_dir / "map_boundaries_admin0.png")
 
-    if "admin0" in results:
+    if "admin0" in results and features:
         units, pv, years = results["admin0"]
         pi = [p for p, _ in PERIODS].index("Meteorological year")
         valid_years = [y for y in range(pv.shape[1]) if np.isfinite(pv[:, y, pi]).sum() > 0.5 * pv.shape[0]]
@@ -1315,7 +1789,9 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
          "## 1. Input", "",
          f"- Temperature data: {prov['gistemp'].get('description', '')}",
          f"- File: `{Path(prov['gistemp']['path']).name}`, SHA-256 `{prov['gistemp']['sha256'][:16]}...`",
-         f"- Boundaries: `{Path(cfg.boundaries).name}`, SHA-256 `{prov['boundaries']['sha256'][:16]}...`",
+         f"- Boundaries ({cfg.boundary_source}): `{Path(prov['boundaries']['path']).name}`, "
+         f"SHA-256 `{prov['boundaries']['sha256'][:16]}...`",
+         f"- Border rule: {cfg.border_rule}; latitude weights: {cfg.lat_weights}",
          ""]
     if prov["gistemp"].get("stale_cache"):
         L += ["**WARNING: download failed; a stale cached GISTEMP file was used.**", ""]
@@ -1359,15 +1835,14 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
 # 14. MAIN WORKFLOW
 # =============================================================================
 
-def run(cfg: Config) -> Path:
-    t_start = time.time()
-    ds = DATASETS.get(cfg.dataset, {})
-    label = cfg.run_label or f"{cfg.dataset}__{Path(cfg.boundaries).stem}"
-    run_dir = Path(cfg.out_dir) / label
-    setup_logging(run_dir)
-    LOG.info("gistemp_to_gaul %s | run %s", __version__, label)
-
-    # --- Step 1: obtain GISTEMP ---------------------------------------------------
+def open_gistemp(cfg: Config, ds: dict):
+    """Download (netCDF) or open (local netCDF / GISS binary) the temperature grid."""
+    if cfg.gistemp_format == "giss_binary":
+        src = Path(cfg.gistemp_file)
+        g_info = {"url": None, "path": str(src), "downloaded": False, "sha256": sha256sum(src),
+                  "description": "GISS 0.5-degree GISTEMP binary (mkTsMap output, 250 km "
+                                 "smoothing, land only) [local file supplied by user]"}
+        return GissBinaryGrid(src, cfg.giss_first_year, cfg.giss_missing_value), g_info
     if cfg.gistemp_file:
         src = Path(cfg.gistemp_file)
         g_info = {"url": None, "path": str(src), "downloaded": False}
@@ -1379,36 +1854,64 @@ def run(cfg: Config) -> Path:
     g_info["description"] = (ds.get("description", "user-supplied file") +
                              (" [local file supplied by user]" if cfg.gistemp_file else ""))
     nc_path = gunzip_if_needed(src)
+    return read_gistemp(nc_path, cfg.gistemp_variable or ds.get("variable", "tempanomaly")), g_info
 
-    # --- Step 2: read and standardise the grid ------------------------------------
-    grid = read_gistemp(nc_path, cfg.gistemp_variable or ds.get("variable", "tempanomaly"))
-    LOG.info("Grid %s x %s, %d-%02d to %d-%02d (published)", len(grid.lat), len(grid.lon),
+
+def run(cfg: Config) -> Path:
+    t_start = time.time()
+    ds = DATASETS.get(cfg.dataset, {})
+    apply_source_defaults(cfg)
+    validate_config(cfg)
+    b_stem = Path(cfg.giss_mask_file).stem if cfg.boundary_source == "giss_mask" else Path(cfg.boundaries).stem
+    label = cfg.run_label or f"{cfg.dataset}__{b_stem}"
+    run_dir = Path(cfg.out_dir) / label
+    setup_logging(run_dir)
+    LOG.info("gistemp_to_gaul %s | run %s", __version__, label)
+
+    # --- Step 1-2: obtain and open GISTEMP -----------------------------------------
+    grid, g_info = open_gistemp(cfg, ds)
+    LOG.info("Grid %s x %s, %d-%02d to %d-%02d (published), reader %s", len(grid.lat), len(grid.lon),
              grid.years[0], grid.months[0], grid.years[grid.n_published - 1],
-             grid.months[grid.n_published - 1])
+             grid.months[grid.n_published - 1], grid.attrs.get("reader"))
     if cfg.rebaseline:
         LOG.info("Re-baselining is applied to unit series, not to the grid")
 
     # --- Step 3: boundaries and weights -------------------------------------------
-    features, read_stats = read_boundaries(cfg.boundaries, cfg.boundary_encoding)
-    b_sha = sha256sum(Path(cfg.boundaries))
-    LOG.info("Read %d boundary features", len(features))
-    fw = get_feature_weights(features, grid, cfg, b_sha)
-    bnd, overlaps = qc_boundaries(features, fw, grid, cfg, read_stats)
-    level_units = build_units(features, fw, grid, cfg)
+    if cfg.boundary_source == "giss_mask":
+        LOG.info("Units from the GISS mask %s", cfg.giss_mask_file)
+        features, b_path = [], Path(cfg.giss_mask_file)
+        b_sha = sha256sum(b_path)
+        level_units, bnd = build_units_from_mask(grid, cfg)
+        read_stats = {"path": str(b_path)}
+        overlaps = pd.DataFrame(columns=["lat", "lon", "sum_of_fractions"])
+    else:
+        b_path = Path(cfg.boundaries)
+        features, read_stats = read_boundaries(cfg.boundaries, cfg.boundary_encoding)
+        b_sha = sha256sum(b_path)
+        LOG.info("Read %d boundary features", len(features))
+        fw = get_feature_weights(features, grid, cfg, b_sha)
+        bnd, overlaps = qc_boundaries(features, fw, grid, cfg, read_stats)
+        level_units = build_units(features, fw, grid, cfg)
+    LOG.info("Border rule %s, latitude weights %s", cfg.border_rule, cfg.lat_weights)
 
     # --- Step 4: cell-level QC (needed before aggregation for FLAGGED_CELLS) -------
-    LOG.info("QC: structure, missing data, range, neighbours...")
-    s_struct = qc_structure(grid, cfg)
-    target = np.zeros(grid.data.shape[1:], dtype=bool).ravel()
-    for _, w in level_units.values():
-        target[w["cell"].values] = True
-    target = target.reshape(grid.data.shape[1:])
-    miss_df, s_missing = qc_missing_grid(grid, target, cfg)
-    range_df, range_flags = qc_range_cells(grid, cfg)
-    nb_df, nb_flags = qc_neighbors(grid, cfg)
+    # One streaming pass over the grid keeps only the target cells in memory.
+    n_cells = len(grid.lat) * len(grid.lon)
+    unit_cells = np.unique(np.concatenate([w["cell"].values for _, w in level_units.values()]))
+    scope = cfg.qc_cell_scope
+    if scope == "auto":
+        scope = "all" if cfg.gistemp_format == "netcdf" else "target"
+    target = np.arange(n_cells) if scope == "all" else unit_cells
+    in_units = np.isin(target, unit_cells)
+    LOG.info("QC: structure, missing data, range, neighbours on %d cells (%s)...", len(target), scope)
+    scan = scan_grid(grid, target, cfg, in_units)
+    X, nb_flags, nb_df, miss_df = scan["X"], scan["nb_flags"], scan["nb_df"], scan["missing"]
+    s_struct = scan["structure"]
+    s_missing = missing_summary(miss_df, cfg)
+    range_df, range_flags = qc_range_target(X, grid, target, cfg)
     cell_flags = range_flags | nb_flags
-    implausible = np.abs(np.nan_to_num(grid.data)) > cfg.qc_abs_plausible_c
-    cell_flags |= implausible
+    cell_flags |= np.abs(np.nan_to_num(X)) > cfg.qc_abs_plausible_c
+    LOG.info("  %d range flags, %d neighbour flags", len(range_df), len(nb_df))
 
     # --- Step 5: aggregate, derive periods, unit-level QC, write outputs -----------
     n_years = len(grid.years) // 12
@@ -1417,7 +1920,13 @@ def run(cfg: Config) -> Path:
     for level, (units, w) in level_units.items():
         key = cfg.admin0_code_field if level == "admin0" else cfg.admin1_code_field
         LOG.info("Aggregating %s (%d units)...", level, len(units))
-        agg = aggregate(grid, units, w, key, cell_flags, cfg)
+        uidx = pd.Series(np.arange(len(units)), index=units[key].values)
+        pu = uidx.reindex(w["unit"].values).values
+        keep = ~pd.isna(pu)
+        pu = pu[keep].astype(np.int64)
+        pt = np.searchsorted(target, w["cell"].values[keep])
+        agg = aggregate_pairs(X, cell_flags, pu, pt, w["w"].values[keep].astype(float),
+                              len(units), cfg)
         val = agg["value"]
         if cfg.rebaseline:
             mv = val.reshape(len(units), n_years, 12)
@@ -1490,11 +1999,14 @@ def run(cfg: Config) -> Path:
             "script_sha256": sha256sum(Path(__file__)), "run_utc": utc_now(),
             "elapsed_s": None, "config": asdict(cfg), "gistemp": g_info,
             "gistemp_attrs": grid.attrs,
-            "boundaries": {"path": cfg.boundaries, "sha256": b_sha, "prj": read_stats.get("prj")},
+            "boundaries": {"path": str(b_path), "source": cfg.boundary_source, "sha256": b_sha,
+                           "prj": read_stats.get("prj")},
             "libraries": library_versions()}
     if cfg.make_maps:
         LOG.info("Drawing maps...")
-        freq = nb_flags[:grid.n_published].mean(axis=0)
+        freq = np.zeros(n_cells)
+        freq[target] = nb_flags[:grid.n_published].mean(axis=0)
+        freq = freq.reshape(len(grid.lat), len(grid.lon))
         make_maps(features, level_units, results, grid, freq, cfg, run_dir, label)
     write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd,
                     len(range_df), len(nb_df), unit_qc, label)
