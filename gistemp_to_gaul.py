@@ -342,10 +342,15 @@ class Grid:
     @property
     def cell_area_km2(self) -> np.ndarray:
         """Exact area of every cell on a sphere of radius 6371 km, (n_lat, n_lon)."""
-        r = 6371.0
-        le, oe = np.radians(self.lat_edges), np.radians(self.lon_edges)
-        band = r * r * (np.sin(le[1:]) - np.sin(le[:-1]))
-        return np.outer(band, np.diff(oe))
+        return cell_area_km2(self.lat_edges, self.lon_edges)
+
+
+def cell_area_km2(lat_edges, lon_edges) -> np.ndarray:
+    """Exact area (km2) of every cell of a lat/lon grid on a sphere of radius 6371 km."""
+    r = 6371.0
+    le, oe = np.radians(np.asarray(lat_edges)), np.radians(np.asarray(lon_edges))
+    band = r * r * (np.sin(le[1:]) - np.sin(le[:-1]))
+    return np.outer(band, np.diff(oe))
 
 
 def centres_to_edges(c: np.ndarray) -> np.ndarray:
@@ -677,8 +682,125 @@ def feature_cell_fractions(rings, lat_edges, lon_edges, n_sub):
     ii, jj = np.nonzero(frac > 1e-9)
     if ii.size:
         return ii + i0, jj + j0, frac[ii, jj], "area_fraction"
+    return _subgrid_fallback(rings, lat_edges, lon_edges)
 
-    # Fallback for features smaller than the sampling resolution.
+
+def _bbox_cells(allv, lat_edges, lon_edges):
+    """Index range (i0, i1, j0, j1) of the grid cells covering a vertex bounding box."""
+    (bx0, by0), (bx1, by1) = allv.min(axis=0), allv.max(axis=0)
+    nlat, nlon = len(lat_edges) - 1, len(lon_edges) - 1
+    i0 = max(np.searchsorted(lat_edges, by0, "right") - 1, 0)
+    i1 = min(np.searchsorted(lat_edges, by1, "left"), nlat)
+    j0 = max(np.searchsorted(lon_edges, bx0, "right") - 1, 0)
+    j1 = min(np.searchsorted(lon_edges, bx1, "left"), nlon)
+    return i0, max(i1, i0 + 1), j0, max(j1, j0 + 1)
+
+
+def scanline_intervals(rings, y_origin, sy, nrow, x_origin, sx, ncol):
+    """
+    Inside intervals of a polygon (even-odd rule over all rings) on a regular
+    lattice of sample points: row r is at y_origin + (r + 0.5) sy, column c at
+    x_origin + (c + 0.5) sx, for 0 <= r < nrow, 0 <= c < ncol.
+    Returns (row, col_start, col_end) arrays, sorted by row then column; the
+    sample points (row, c) with col_start <= c < col_end are inside.
+    """
+    empty = (np.array([], np.int64),) * 3
+    if not rings:
+        return empty
+    x0s, y0s, x1s, y1s = [], [], [], []
+    for r in rings:
+        if not np.array_equal(r[0], r[-1]):
+            r = np.vstack([r, r[:1]])
+        x0s.append(r[:-1, 0]); y0s.append(r[:-1, 1]); x1s.append(r[1:, 0]); y1s.append(r[1:, 1])
+    x0, y0 = np.concatenate(x0s), np.concatenate(y0s)
+    x1, y1 = np.concatenate(x1s), np.concatenate(y1s)
+    ylo, yhi = np.minimum(y0, y1), np.maximum(y0, y1)
+    # Sample row r crosses an edge if ylo <= y_r < yhi (half-open: vertices count once).
+    r_start = np.clip(np.ceil((ylo - y_origin) / sy - 0.5), 0, nrow).astype(np.int64)
+    r_end = np.clip(np.ceil((yhi - y_origin) / sy - 0.5), 0, nrow).astype(np.int64)
+    n = r_end - r_start
+    sel = np.flatnonzero(n > 0)
+    if not sel.size:
+        return empty
+    n = n[sel]
+    e = np.repeat(sel, n)
+    off = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+    r = r_start[e] + off
+    y = y_origin + (r + 0.5) * sy
+    x = x0[e] + (y - y0[e]) * (x1[e] - x0[e]) / (y1[e] - y0[e])
+    order = np.lexsort((x, r))
+    r, x = r[order], x[order]
+    cnt_row = np.bincount(r, minlength=nrow)
+    if (cnt_row % 2).any():               # numerically unclosed ring: drop last crossing
+        last = np.cumsum(cnt_row) - 1
+        keep = np.ones(r.size, bool)
+        keep[last[(cnt_row % 2) == 1]] = False
+        r, x = r[keep], x[keep]
+    ra, xa, xb = r[0::2], x[0::2], x[1::2]
+    cs = np.clip(np.ceil((xa - x_origin) / sx - 0.5), 0, ncol).astype(np.int64)
+    ce = np.clip(np.ceil((xb - x_origin) / sx - 0.5), 0, ncol).astype(np.int64)
+    ok = ce > cs
+    return ra[ok], cs[ok], ce[ok]
+
+
+def feature_cell_fractions_scanline(rings, lat_edges, lon_edges, n_sub):
+    """
+    Same result as feature_cell_fractions (identical sample points, even-odd
+    rule and cos(latitude) weights), computed by scanline rasterisation:
+    for every row of sub-sample points, the crossings of all polygon edges are
+    sorted and paired into inside intervals, and the inside points are counted
+    per cell. Cost grows with the number of edges plus rows, not with
+    points x vertices, so it is practical on fine grids (0.5 and 0.1 degree)
+    and for features with millions of vertices.
+
+    Returns (lat_index, lon_index, fraction, method), like feature_cell_fractions.
+    """
+    if not rings:
+        return np.array([], int), np.array([], int), np.array([]), "empty"
+    allv = np.vstack(rings)
+    i0, i1, j0, j1 = _bbox_cells(allv, lat_edges, lon_edges)
+    le, oe = lat_edges[i0:i1 + 1], lon_edges[j0:j1 + 1]
+    ni, nj = i1 - i0, j1 - j0
+    sy, sx = (le[1] - le[0]) / n_sub, (oe[1] - oe[0]) / n_sub
+    nrow, ncol = ni * n_sub, nj * n_sub
+
+    frac = np.zeros((ni, nj))
+    ra, cs, ce = scanline_intervals(rings, le[0], sy, nrow, oe[0], sx, ncol)
+    if ra.size:
+        # Inside intervals are disjoint and sorted along the key row*BIG+col, so the
+        # number of inside points before any key is a cumulative sum + partial interval.
+        big = ncol + 1
+        ks, ln = ra * big + cs, ce - cs
+        before = np.concatenate([[0], np.cumsum(ln)[:-1]])
+        q = (np.arange(nrow)[:, None] * big + np.arange(nj + 1)[None, :] * n_sub).ravel()
+        m = np.searchsorted(ks, q, "right") - 1
+        mm = np.clip(m, 0, None)
+        F = np.where(m >= 0, before[mm] + np.clip(q - ks[mm], 0, ln[mm]), 0).reshape(nrow, nj + 1)
+        cnt = np.diff(F, axis=1).reshape(ni, n_sub, nj)
+        w = np.cos(np.radians(le[0] + (np.arange(nrow) + 0.5) * sy)).reshape(ni, n_sub)
+        frac = (cnt * w[:, :, None]).sum(axis=1) / (n_sub * w.sum(axis=1))[:, None]
+
+    ii, jj = np.nonzero(frac > 1e-9)
+    if ii.size:
+        return ii + i0, jj + j0, frac[ii, jj], "area_fraction"
+    return _subgrid_fallback(rings, lat_edges, lon_edges)
+
+
+def feature_vertex_cells(rings, lat_edges, lon_edges):
+    """(lat_index, lon_index) of every grid cell that contains a vertex of the feature."""
+    if not rings:
+        return np.array([], int), np.array([], int)
+    v = np.vstack(rings)
+    nlat, nlon = len(lat_edges) - 1, len(lon_edges) - 1
+    i = np.clip(np.searchsorted(lat_edges, v[:, 1], "right") - 1, 0, nlat - 1)
+    j = np.clip(np.searchsorted(lon_edges, v[:, 0], "right") - 1, 0, nlon - 1)
+    flat = np.unique(i * nlon + j)
+    return flat // nlon, flat % nlon
+
+
+def _subgrid_fallback(rings, lat_edges, lon_edges):
+    """Fallback for features smaller than the sampling resolution."""
+    nlat, nlon = len(lat_edges) - 1, len(lon_edges) - 1
     area = abs(sum(_ring_area_deg2(r) for r in rings))
     big = max(rings, key=lambda r: abs(_ring_area_deg2(r)))
     y, x = big[:, 1].mean(), big[:, 0].mean()

@@ -1,0 +1,23 @@
+{
+  "paths_file": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/config_paths.json",
+  "gaul2015_shp": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/g2015_2014_0.shp",
+  "gaul2015_encoding": "cp1252",
+  "gaul2015_code_field": "ADM0_CODE",
+  "gaul2015_name_field": "ADM0_NAME",
+  "gaul2015_names_csv": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/g2015_2014_0.csv",
+  "gaul2015_names_encoding": "latin-1",
+  "gaul2024_shp": "/Volumes/Crucial X10/FAO/gistemp_gaul/data/GAUL_2024_L1.shp",
+  "gaul2024_code_field": "gaul0_code",
+  "gaul2024_name_field": "gaul0_name",
+  "gaul2024_iso3_field": "iso3_code",
+  "mapping_csv": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/mapping.csv",
+  "mask": "/Volumes/Crucial X10/FAO/fao_giss_v4/work/grid_data.npy",
+  "crosswalk_res_deg": 0.1,
+  "crosswalk_subsample": 4,
+  "crosswalk_overlap_method": "sample_labels",
+  "crosswalk_small_unit_km2": 100.0,
+  "one_to_one_share": 0.9,
+  "name_similar_ratio": 0.8,
+  "cache_dir": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/cache",
+  "out_dir": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/reports"
+}
