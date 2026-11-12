@@ -1,0 +1,17 @@
+{
+  "ROOT": "/Volumes/Crucial X10/FAO",
+  "GISS_DIR": "/Volumes/Crucial X10/FAO/fao_giss_v4",
+  "BINARY": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/out_data_ghcnv4_ersstv5.250",
+  "MASK": "/Volumes/Crucial X10/FAO/fao_giss_v4/work/grid_data.npy",
+  "GISS_OUTPUT": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/data",
+  "GISS_OUTPUT_ZIP": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/faostat_data_2025.zip",
+  "PREVIOUS_RUN": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/faostat_data_2024.zip",
+  "MAPPING": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/mapping.csv",
+  "GAUL2015_NAMES": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/g2015_2014_0.csv",
+  "GAUL2015_SHP": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/g2015_2014_0.shp",
+  "GAUL2024_SHP": "/Volumes/Crucial X10/FAO/gistemp_gaul/data/GAUL_2024_L1.shp",
+  "NETCDF_2DEG": "/Volumes/Crucial X10/FAO/gistemp_gaul/data/gistemp250_GHCNv4.nc",
+  "OUR_PACKAGE": "/Volumes/Crucial X10/FAO/gistemp_gaul",
+  "REPRO_SCRIPT": "/Volumes/Crucial X10/FAO/reproduce_giss_fao.py",
+  "PROJECT_DIR": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype"
+}

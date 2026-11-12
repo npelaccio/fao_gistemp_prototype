@@ -1,0 +1,19 @@
+# Conda environment for gistemp_to_gaul.py
+#   conda env create -f environment.yml
+#   conda activate gistemp-gaul
+# After the first successful run, freeze exact versions for full reproducibility:
+#   conda env export --no-builds > environment.lock.yml
+# Development test run used: Python 3.12.3, numpy 2.4.4, pandas 3.0.2,
+# matplotlib 3.10.8, scipy 1.17.1 (xarray/netCDF4 path not exercised offline).
+name: gistemp-gaul
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10
+  - numpy>=1.24
+  - pandas>=2.0
+  - matplotlib>=3.7
+  - xarray>=2023.1
+  - netcdf4>=1.6
+  - scipy>=1.10          # only needed for tests/test_synthetic.py
+  # - geopandas>=0.14    # optional: only for non-shapefile boundaries (e.g. GeoPackage)
