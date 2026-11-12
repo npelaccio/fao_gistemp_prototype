@@ -25,8 +25,12 @@ import gistemp_to_gaul as g  # noqa: E402
 PATHS = json.loads((ROOT / "config_paths.json").read_text())
 
 
-class Skip(Exception):
-    pass
+try:                                    # under pytest, [real] tests are reported as skipped
+    import pytest
+    Skip = pytest.skip.Exception
+except ImportError:
+    class Skip(Exception):
+        pass
 
 
 def need(*keys):
@@ -117,7 +121,7 @@ def synthetic_binary(path, n_months=30, seed=0):
     rng = np.random.default_rng(seed)
     d = (0.5 * rng.normal(size=(n_months, 360, 720))).astype("float32")
     d[:, :20, :] = np.nan                       # never observed near the South Pole
-    d[3, 100:120, 200:260] = np.nan
+    d[min(3, n_months - 1), 100:120, 200:260] = np.nan
     g.write_giss_binary(path, d, first_year=1880)
     return d
 
@@ -492,6 +496,164 @@ def test_long_table_faostat_and_csv_names():
     assert a60.coverage_tier.iloc[0] == "moderate"            # coverage 0.544
     assert "faostat_rule" in units and "11.csv" in files and "22.csv" in files
     assert "gaul0_code_3.csv" in files and "gaul0_code_6.csv" in files and len(files) == 6
+
+
+# =============================================================================
+# Task 7: QC additions
+# =============================================================================
+
+def _write_delivery(folder, tables):
+    folder.mkdir(parents=True, exist_ok=True)
+    for stem, rows in tables.items():
+        df = pd.DataFrame(rows, columns=g.GISS_CSV_COLUMNS)
+        df.to_csv(folder / f"{stem}.csv", index=False)
+        (folder / f"._{stem}.csv").write_bytes(b"\x00\x05junk")      # macOS metadata: ignored
+
+
+def test_revision_check_synthetic():
+    """Revised (> threshold), appeared and disappeared values are reported; small ones not."""
+    base = [[1990] + [0.1] * 17, [1991] + [0.2] * 17]
+    cur = [r[:] for r in base]
+    cur[0][1] = 0.35          # JAN 1990 +0.25 -> revised
+    cur[1][17] = 0.25         # metANN 1991 +0.05 -> below threshold
+    cur[1][5] = 9999.0        # APR 1991 disappeared
+    prev2 = [r[:] for r in base]
+    prev2[0][2] = 9999.0      # FEB 1990 appears in current
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_delivery(Path(tmp) / "prev", {"1": prev2, "5": base})
+        _write_delivery(Path(tmp) / "cur", {"1": cur, "7": base})
+        r = g.revision_check(Path(tmp) / "cur", Path(tmp) / "prev", 0.1)
+    v, s = r["values"], r["summary"]
+    assert s["files_only_in_current"] == ["7"] and s["files_only_in_previous"] == ["5"]
+    assert s["n_values_revised_gt_threshold"] == 1 and s["n_values_appeared"] == 1
+    assert s["n_values_disappeared"] == 1
+    rv = v[v.kind == "revised"].iloc[0]
+    assert (rv.year, rv.column) == (1990, "JAN") and abs(rv.difference - 0.25) < 1e-9
+    assert set(v.kind) == {"revised", "appeared", "disappeared"}
+    assert s["largest"]["file"] == "1" and abs(s["largest"]["abs_diff"] - 0.25) < 1e-9
+
+
+def test_revision_check_giss_deliveries():
+    """[real] GISS's own 2025 vs 2024 deliveries: Aksai Chin (code 2) early-record annual
+    values shifted by up to 0.94 degC (known example)."""
+    need("GISS_OUTPUT_ZIP", "PREVIOUS_RUN")
+    r = g.revision_check(PATHS["GISS_OUTPUT_ZIP"], PATHS["PREVIOUS_RUN"], 0.1)
+    by = r["by_unit"].set_index("file")
+    assert 0.93 <= by.loc["2", "max_abs_diff_metANN"] <= 0.95, by.loc["2", "max_abs_diff_metANN"]
+    assert r["summary"]["n_files_current"] == 277
+
+
+def test_revision_check_in_workflow():
+    """run() compares its GISS-format output with revision_previous and reports it."""
+    import shutil
+    import test_synthetic as ts
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "SYN_L1"
+        ts.write_shapefile(base, ts.FEATURES)
+        ts.write_gistemp(Path(tmp) / "syn.nc")
+        common = dict(boundaries=str(base.with_suffix(".shp")), gistemp_file=str(Path(tmp) / "syn.nc"),
+                      giss_csv_key="gaul2024")
+        rd = _run_workflow(tmp, run_label="first", **common)
+        prev = Path(tmp) / "prev"
+        shutil.copytree(rd / "giss_csv", prev)
+        t = pd.read_csv(prev / "1.csv")
+        t.loc[t.YEAR == 2000, "JUL"] += 0.5
+        t.to_csv(prev / "1.csv", index=False)
+        rd2 = _run_workflow(tmp, run_label="second", revision_previous=str(prev), **common)
+        v = pd.read_csv(rd2 / "qc_revisions.csv")
+        rep = (rd2 / "qc_report.md").read_text()
+    assert len(v) == 1 and v.file.iloc[0] == 1 and v.year.iloc[0] == 2000 and v.column.iloc[0] == "JUL"
+    assert abs(v.difference.iloc[0] + 0.5) < 1e-6
+    assert "revised by more than the threshold: **1**" in rep
+
+
+def test_scaled_neighbour_threshold():
+    """scaled_std stops over-flagging a highly variable region but still catches a spike in
+    a stable region."""
+    rng = np.random.default_rng(11)
+    nt, nlat, nlon = 480, 30, 60
+    d = (0.2 * rng.normal(size=(nt, nlat, nlon))).astype("float32")
+    d[:, 20:, :] *= 15                                   # 'Arctic': sd 3 degC, independent cells
+    d[100, 5, 5] += 3.0                                  # spike in the stable region
+    lat = np.linspace(-90 + 3, 90 - 3, nlat)
+    lon = np.linspace(-180 + 3, 180 - 3, nlon)
+    grid = g.Grid(d, lat, lon, np.repeat(np.arange(1980, 2020), 12), np.tile(np.arange(1, 13), 40), nt, {})
+    target = np.arange(nlat * nlon)
+    fixed = g.scan_grid(grid, target, g.Config(chunk_months=100))
+    scaled = g.scan_grid(grid, target, g.Config(chunk_months=100, qc_neighbor_threshold_mode="scaled_std"))
+    arctic = (target // nlon) >= 21
+    nf, ns = fixed["nb_flags"][:, arctic].mean(), scaled["nb_flags"][:, arctic].mean()
+    assert nf > 0.2 and ns < 0.05, (nf, ns)
+    k = 5 * nlon + 5
+    assert fixed["nb_flags"][100, k] and scaled["nb_flags"][100, k]
+    th = g.neighbour_thresholds(grid, target, g.Config(qc_neighbor_threshold_mode="scaled_std"))
+    assert th.shape == (12, nlat * nlon) and 0.4 < np.median(th[:, k]) < 0.8      # 3 x ~0.2
+    assert "threshold_c" in scaled["nb_df"]
+
+
+# =============================================================================
+# Task 8: configuration A end to end, auto format, validation
+# =============================================================================
+
+def test_configuration_A_equals_reproduce_with_real_mask():
+    """[real] Configuration A on a synthetic binary with the REAL MASK writes GISS-format
+    files byte-identical to what reproduce_giss_fao.py writes for the same inputs."""
+    import csv
+    import reproduce_giss_fao as rp
+    need("MASK")
+    with tempfile.TemporaryDirectory() as tmp:
+        b = Path(tmp) / "syn.250"
+        synthetic_binary(b, n_months=48, seed=7)
+        rd = _run_workflow(tmp, gistemp_format="giss_binary", gistemp_file=str(b),
+                           boundary_source="giss_mask", giss_mask_file=PATHS["MASK"],
+                           border_rule="full_cell", lat_weights="legacy_giss", period_rules="giss",
+                           giss_csv_key="gaul2015", output_start_year=1880, run_label="A_real_mask")
+        grid = rp.load_grid_data(PATHS["MASK"])
+        cells, kidx, w, codes = rp.build_pairs(grid)
+        monthly = rp.country_months(b, cells, kidx, w, len(codes))
+        ref = Path(tmp) / "ref"
+        ref.mkdir()
+        for i, code in enumerate(codes):          # as reproduce_giss_fao.py --out does
+            with open(ref / f"{code}.csv", "w", newline="") as f:
+                wr = csv.writer(f, lineterminator="\n")
+                wr.writerow(rp.COLS)
+                for y, r in enumerate(rp.giss_table(monthly[i])):
+                    wr.writerow([str(1880 + y)] + r)
+        mine = sorted(f.name for f in (rd / "giss_csv").glob("*.csv"))
+        theirs = sorted(f.name for f in ref.glob("*.csv"))
+        assert mine == theirs and len(mine) == 275
+        diff = [n for n in mine if (rd / "giss_csv" / n).read_bytes() != (ref / n).read_bytes()]
+        assert not diff, diff[:5]
+
+
+def test_gistemp_format_auto():
+    with tempfile.TemporaryDirectory() as tmp:
+        b = Path(tmp) / "syn.250"
+        synthetic_binary(b, n_months=2)
+        nc = Path(tmp) / "x.nc"
+        nc.write_bytes(b"CDF\x01" + b"\x00" * 100)
+        assert g.load_config(None, {"gistemp_file": str(b)}).gistemp_format == "giss_binary"
+        assert g.load_config(None, {"gistemp_file": str(nc)}).gistemp_format == "netcdf"
+        assert g.load_config(None, {}).gistemp_format == "netcdf"
+
+
+def test_config_validation():
+    """Inconsistent settings fail early with a clear message."""
+    bad = [dict(boundary_source="giss_mask", giss_mask_file="x.npy"),            # area_fraction
+           dict(boundary_source="giss_mask", border_rule="full_cell"),           # no mask file
+           dict(gistemp_format="giss_binary"),                                    # no file
+           dict(border_rule="half_cell"), dict(lat_weights="cosine"), dict(period_rules="loose"),
+           dict(giss_csv_key="iso3"), dict(min_valid_coverage=1.5),
+           dict(coverage_tier_full=0.4, coverage_tier_moderate=0.6)]
+    for over in bad:
+        try:
+            g.load_config(None, over)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {over}")
+    cfg = g.load_config(None, dict(boundary_source="giss_mask", giss_mask_file="x.npy",
+                                   border_rule="full_cell"))
+    assert cfg.admin0_code_field == "gaul2015_code" and cfg.iso3_field is None
 
 
 # =============================================================================
