@@ -176,8 +176,15 @@ class Config:
     rebaseline: bool = False             # re-centre each unit on its own baseline
     std_ddof: int = 1                    # 1 = sample standard deviation
     output_start_year: int | None = 1951
-    min_valid_coverage: float = 0.5      # min. share of unit area with data
-    annual_min_months: int = 12          # months needed for a (met.) year value
+    min_valid_coverage: float = 0.0      # min. share of unit area with data; 0 = any data
+                                         # (a value whenever coverage > 0, as GISS does)
+    annual_min_months: int = 12          # months needed for a calendar-year value (and,
+                                         # under period_rules strict, a met.-year value)
+    period_rules: str = "giss"           # "giss": months rounded to 3 decimals, a season is
+                                         # the mean of its available months if <= 1 of 3 is
+                                         # missing, metANN the mean of the 4 seasons if <= 1
+                                         # is missing (read_binary.py); "strict": v0.1 rules
+                                         # (seasons need 3 months, years annual_min_months)
 
     # --- Quality control thresholds ---------------------------------------------
     qc_abs_plausible_c: float = 20.0     # |anomaly| above this is implausible
@@ -239,8 +246,8 @@ def validate_config(cfg: Config) -> None:
         raise ValueError("admin1 output requested but admin1_code_field is not set")
     if cfg.baseline_start > cfg.baseline_end:
         raise ValueError("baseline_start must be <= baseline_end")
-    if not 0 < cfg.min_valid_coverage <= 1:
-        raise ValueError("min_valid_coverage must be in (0, 1]")
+    if not 0 <= cfg.min_valid_coverage <= 1:
+        raise ValueError("min_valid_coverage must be in [0, 1] (0 = any data)")
     if not 1 <= cfg.annual_min_months <= 12:
         raise ValueError("annual_min_months must be between 1 and 12")
     if cfg.subsample < 2:
@@ -248,6 +255,7 @@ def validate_config(cfg: Config) -> None:
     choices = {"boundary_source": ("shapefile", "giss_mask"),
                "border_rule": ("area_fraction", "full_cell"),
                "lat_weights": ("exact_area", "legacy_giss"),
+               "period_rules": ("giss", "strict"),
                "gistemp_format": ("netcdf", "giss_binary"),
                "qc_cell_scope": ("auto", "target", "all"),
                "weights_algorithm": ("scanline", "point_in_polygon")}
@@ -1268,6 +1276,69 @@ def period_values(monthly: np.ndarray, cfg: Config, reducer: str = "mean") -> np
     return np.stack(parts, axis=2)
 
 
+#: Index (within the year, 0 = January) of the last month of each period; DJF etc. as above.
+PERIOD_LAST_MONTH = list(range(12)) + [1, 4, 7, 10, 10, 11]
+
+
+def period_values_giss(monthly: np.ndarray, cfg: Config) -> np.ndarray:
+    """
+    Periods with the GISS rules of read_binary.py, computed with
+    reproduce_giss_fao.giss_table (so the arithmetic and rounding are GISS's own):
+      * months rounded to 3 decimals first;
+      * season = mean of its available months if at most 1 of 3 is missing (DJF uses
+        the previous December; the first year's previous December is missing);
+      * metANN ("Meteorological year") = mean of the 4 seasons if at most 1 is missing;
+      * seasons and metANN rounded to 3 decimals.
+    The calendar year (not produced by GISS) is the mean of the 12 rounded months when at
+    least cfg.annual_min_months are present, rounded to 3 decimals.
+    Returns (unit, n_years, 18) with NaN = missing.
+    """
+    from reproduce_giss_fao import BAD, giss_table
+    n_u = monthly.shape[0]
+    n_y = monthly.shape[1] // 12
+    out = np.full((n_u, n_y, len(PERIODS)), np.nan)
+    for u in range(n_u):
+        x = np.where(np.isnan(monthly[u]), BAD, monthly[u])
+        t = np.asarray(giss_table(x), dtype=float)            # (n_y, 17)
+        t[t == BAD] = np.nan
+        out[u, :, :16] = t[:, :16]
+        out[u, :, 16] = t[:, 16]
+    m = out[:, :, :12]
+    cnt = (~np.isnan(m)).sum(axis=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        cal = np.nanmean(m, axis=2)
+    cal = np.vectorize(lambda v: round(v, 3) if np.isfinite(v) else np.nan, otypes=[float])(cal)
+    out[:, :, 17] = np.where(cnt >= cfg.annual_min_months, cal, np.nan)
+    return out
+
+
+def period_aux_giss(monthly: np.ndarray, reducer: str) -> np.ndarray:
+    """
+    Companion of period_values_giss for per-month attributes (coverage, flags) of a
+    multi-month period: "mean" = mean over ALL months of the period, a missing month
+    counting as 0 (so a season built from 2 of 3 months has at most 2/3 coverage);
+    "any" = 1 if any of its months is 1. monthly: (unit, n_years*12), NaN = missing.
+    """
+    n_u = monthly.shape[0]
+    m = np.nan_to_num(monthly.reshape(n_u, -1, 12))
+    dec_prev = np.concatenate([np.zeros((n_u, 1)), m[:, :-1, 11]], axis=1)
+    met = np.concatenate([dec_prev[:, :, None], m[:, :, :11]], axis=2)
+    red = (lambda a: a.mean(axis=2)) if reducer == "mean" else (lambda a: a.max(axis=2))
+    parts = [m[:, :, i] for i in range(12)]
+    parts += [red(met[:, :, s:s + 3]) for s in (0, 3, 6, 9)]
+    parts += [red(met), red(m)]
+    return np.stack(parts, axis=2)
+
+
+def mask_unpublished(p: np.ndarray, n_published: int) -> np.ndarray:
+    """Periods ending after the last published month are not reported (they are
+    incomplete because they are not over yet, not because data are missing)."""
+    n_y = p.shape[1]
+    last = np.arange(n_y)[:, None] * 12 + np.array(PERIOD_LAST_MONTH)[None, :]
+    return np.where((last >= n_published)[None], np.nan, p)
+
+
 def baseline_stats(p: np.ndarray, years: np.ndarray, cfg: Config) -> tuple[np.ndarray, np.ndarray]:
     """Mean and standard deviation over the baseline years for (unit, year, period)."""
     sel = (years >= cfg.baseline_start) & (years <= cfg.baseline_end)
@@ -1932,11 +2003,18 @@ def run(cfg: Config) -> Path:
             mv = val.reshape(len(units), n_years, 12)
             bmean, _ = baseline_stats(mv, years, cfg)
             val = (mv - bmean[:, None, :]).reshape(len(units), -1)
-        p_val = period_values(val, cfg)
-        p_cov = period_values(np.where(np.isnan(val), np.nan, agg["coverage"]), cfg, reducer="min")
         flagged_month = np.where(np.isnan(val), np.nan,
                                  (agg["flag_share"] >= cfg.qc_flagged_cell_share).astype(float))
-        p_flag = np.nan_to_num(period_values(flagged_month, cfg, reducer="mean")) > 0
+        mcov = np.where(np.isnan(val), np.nan, agg["coverage"])
+        if cfg.period_rules == "giss":
+            p_val = period_values_giss(val, cfg)
+            p_cov = period_aux_giss(mcov, "mean")
+            p_flag = period_aux_giss(flagged_month, "any") > 0
+        else:
+            p_val = period_values(val, cfg)
+            p_cov = period_values(mcov, cfg, reducer="min")
+            p_flag = np.nan_to_num(period_values(flagged_month, cfg, reducer="mean")) > 0
+        p_val = mask_unpublished(p_val, grid.n_published)
         p_range = qc_unit_range(p_val, cfg)
         sub = (units["weight_method"] == "subgrid_fallback").values
         b_mean, b_std = baseline_stats(p_val, years, cfg)

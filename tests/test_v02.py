@@ -348,6 +348,88 @@ def test_giss_mask_full_cell_legacy_reproduces_reproduce_script():
 
 
 # =============================================================================
+# Task 4: period and completeness rules
+# =============================================================================
+
+FIXTURE_1883 = [9999, 9999, -1.789, 1.507, -0.581, 0.141, 9999, 0.334, 9999, -1.179, -1.546, -1.182]
+
+
+def test_giss_period_rules_fixture():
+    """Country 2, year 1883 (task brief): seasons 9999, -0.288, 0.237, -1.363; metANN -0.471."""
+    cfg = g.Config()
+    m = np.full((1, 24), np.nan)                           # 1882 all missing (prev. Dec missing)
+    m[0, 12:] = [np.nan if v == 9999 else v for v in FIXTURE_1883]
+    p = g.period_values_giss(m, cfg)[0, 1]
+    seas, ann = p[12:16], p[16]
+    assert np.isnan(seas[0]) and list(seas[1:]) == [-0.288, 0.237, -1.363], seas
+    assert ann == -0.471, ann
+    assert np.isnan(p[17])                                 # calendar year needs 12 months
+    # strict rules (v0.1): only MAM (all 3 months present); no DJF/JJA/SON/met. year
+    q = g.period_values(m, g.Config(period_rules="strict"))[0, 1]
+    assert np.isnan(q[12]) and np.isnan(q[14]) and np.isnan(q[15]) and np.isnan(q[16])
+    assert abs(q[13] - np.mean([-1.789, 1.507, -0.581])) < 1e-12
+
+
+def test_giss_period_rules_reproduce_delivered_rows():
+    """[real] Seasons and metANN recomputed from the delivered monthly values equal the
+    delivered seasons and metANN, for every year of three countries (incl. country 2)."""
+    need("GISS_OUTPUT")
+    cfg = g.Config()
+    for code in (2, 1, 231):
+        p = Path(PATHS["GISS_OUTPUT"]) / f"{code}.csv"
+        if not p.exists():
+            continue
+        t = pd.read_csv(p)
+        months = t.iloc[:, 1:13].values.astype(float)
+        months[months == 9999.0] = np.nan
+        out = g.period_values_giss(months.reshape(1, -1), cfg)[0]
+        ref = t.iloc[:, 13:18].values.astype(float)
+        ref[ref == 9999.0] = np.nan
+        mine = out[:, 12:17]
+        assert np.array_equal(np.isnan(mine), np.isnan(ref)), code
+        assert np.nanmax(np.abs(mine - ref)) == 0.0, (code, np.nanmax(np.abs(mine - ref)))
+        if code == 2:
+            r = t[t.YEAR == 1883].iloc[0]
+            assert [r["M-A-M"], r["J-J-A"], r["S-O-N"], r["metANN"]] == [-0.288, 0.237, -1.363, -0.471]
+
+
+def test_giss_period_coverage_and_flags():
+    """Season coverage = mean over its 3 months (missing month = 0); flags: any month."""
+    cov = np.full((1, 24), 1.0)
+    cov[0, 12 + 3] = np.nan                                 # April of year 2 missing
+    c = g.period_aux_giss(cov, "mean")[0, 1]
+    assert abs(c[13] - 2 / 3) < 1e-12 and c[14] == 1.0 and abs(c[16] - 11 / 12) < 1e-12
+    fl = np.zeros((1, 24))
+    fl[0, 11] = 1                                           # December of year 1 flagged
+    f = g.period_aux_giss(fl, "any")[0]
+    assert f[1, 12] == 1 and f[0, 12] == 0 and f[0, 17] == 1 and f[1, 16] == 1
+
+
+def test_unpublished_periods_masked():
+    """Periods ending after the last published month are dropped (data through Aug)."""
+    p = np.zeros((1, 2, 18))
+    q = g.mask_unpublished(p, 12 + 8)                       # year 2 published to August
+    names = [n for n, _ in g.PERIODS]
+    for n in ("Aug", "DJF", "MAM", "JJA"):
+        assert q[0, 1, names.index(n)] == 0, n
+    for n in ("Sep", "SON", "Meteorological year", "Calendar year"):
+        assert np.isnan(q[0, 1, names.index(n)]), n
+    assert not np.isnan(q[0, 0]).any()
+
+
+def test_default_coverage_is_any_data():
+    """min_valid_coverage defaults to 0: a value whenever any cell has data."""
+    assert g.Config().min_valid_coverage == 0.0 and g.Config().period_rules == "giss"
+    X = np.array([[1.0, np.nan, np.nan, np.nan]], dtype="float32")
+    agg = g.aggregate_pairs(X, np.zeros_like(X, bool), np.zeros(4, int), np.arange(4),
+                            np.ones(4), 1, g.Config())
+    assert agg["value"][0, 0] == 1.0 and agg["coverage"][0, 0] == 0.25
+    agg = g.aggregate_pairs(X, np.zeros_like(X, bool), np.zeros(4, int), np.arange(4),
+                            np.ones(4), 1, g.Config(min_valid_coverage=0.5))
+    assert np.isnan(agg["value"][0, 0])
+
+
+# =============================================================================
 # Runner
 # =============================================================================
 
