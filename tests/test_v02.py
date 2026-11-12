@@ -430,6 +430,71 @@ def test_default_coverage_is_any_data():
 
 
 # =============================================================================
+# Task 5: outputs
+# =============================================================================
+
+def test_coverage_tier():
+    cfg = g.Config()
+    t = g.coverage_tier(np.array([1.0, 0.8, 0.79, 0.5, 0.49, 0.0]), cfg)
+    assert list(t) == ["full", "full", "moderate", "moderate", "limited", "limited"]
+    t = g.coverage_tier(np.array([0.7]), g.Config(coverage_tier_full=0.6))
+    assert list(t) == ["full"]
+
+
+def test_giss_csv_writer_format():
+    """Header, Python-float formatting, 9999.0 for missing, last full year, placeholders, zip."""
+    import zipfile
+    cfg = g.Config(giss_csv_key="gaul2015", giss_csv_placeholders=[0, 32])
+    units = pd.DataFrame({"gaul2015_code": [7, 9]})
+    p = np.full((2, 3, 18), np.nan)
+    p[0, 0, :17] = [0.812, -3.774, 3.8564, 0.375, -0.62, 1, 2, 3, 4, 5, 6, 7, -1.481, 1.451, -0.425,
+                    -1.151, -0.4024]
+    p[0, 1, 0] = -0.0004                                     # rounds to -0.0
+    with tempfile.TemporaryDirectory() as tmp:
+        info = g.write_giss_csvs(Path(tmp), units, "gaul2015_code", p, np.array([1880, 1881, 1882]),
+                                 30, cfg)                        # 30 months: 2 full years
+        lines = (Path(tmp) / "giss_csv" / "7.csv").read_text().split("\n")
+        assert lines[0] == ",".join(g.GISS_CSV_COLUMNS)
+        assert lines[1] == ("1880,0.812,-3.774,3.856,0.375,-0.62,1.0,2.0,3.0,4.0,5.0,6.0,7.0,"
+                            "-1.481,1.451,-0.425,-1.151,-0.402")
+        assert lines[2].startswith("1881,-0.0,9999.0,") and lines[3] == "" and len(lines) == 4
+        allmiss = (Path(tmp) / "giss_csv" / "9.csv").read_text().split("\n")[1]
+        assert allmiss == "1880," + ",".join(["9999.0"] * 17)
+        assert (Path(tmp) / "giss_csv" / "0.csv").exists() and (Path(tmp) / "giss_csv" / "32.csv").exists()
+        with zipfile.ZipFile(Path(tmp) / "data.zip") as z:
+            assert sorted(z.namelist()) == ["0.csv", "32.csv", "7.csv", "9.csv"]
+        assert info["years"] == [1880, 1881] and info["n_files"] == 4
+
+
+def test_long_table_faostat_and_csv_names():
+    """Workflow run with a crosswalk: faostat_code + coverage_tier in the long table,
+    GISS files named by FAOSTAT code, GAUL code otherwise; crosswalk columns in units."""
+    import test_synthetic as ts
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "SYN_L1"
+        ts.write_shapefile(base, ts.FEATURES)
+        ts.write_gistemp(Path(tmp) / "syn.nc")
+        cwp = Path(tmp) / "cw.csv"
+        pd.DataFrame({"gaul2024_gaul0_code": [1, 2, 3], "faostat_code": [11, 22, pd.NA],
+                      "faostat_rule": ["one_to_one"] * 3}).to_csv(cwp, index=False)
+        rd = _run_workflow(tmp, boundaries=str(base.with_suffix(".shp")),
+                           gistemp_file=str(Path(tmp) / "syn.nc"), run_label="out5",
+                           crosswalk_csv=str(cwp), crosswalk_key="gaul2024_gaul0_code")
+        long = pd.read_csv(rd / "temperature_change_admin0_long.csv")
+        units = pd.read_csv(rd / "units_admin0.csv")
+        files = sorted(f.name for f in (rd / "giss_csv").glob("*.csv"))
+        assert (rd / "data.zip").exists()
+    assert {"faostat_code", "coverage", "coverage_tier", "qc_flags"} <= set(long.columns)
+    fs = long.groupby("gaul0_code").faostat_code.first()
+    assert fs[1] == 11 and fs[2] == 22 and pd.isna(fs[3]) and pd.isna(fs[6])
+    assert set(long.coverage_tier) <= {"full", "moderate", "limited"}
+    a60 = long[(long.gaul0_code == 1) & (long.year == 1960) & (long.period == "Jan")]
+    assert a60.coverage_tier.iloc[0] == "moderate"            # coverage 0.544
+    assert "faostat_rule" in units and "11.csv" in files and "22.csv" in files
+    assert "gaul0_code_3.csv" in files and "gaul0_code_6.csv" in files and len(files) == 6
+
+
+# =============================================================================
 # Runner
 # =============================================================================
 

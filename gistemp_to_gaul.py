@@ -156,7 +156,10 @@ class Config:
     extra_admin0_fields: list = field(default_factory=lambda: ["continent"])
     exclude_iso3: list = field(default_factory=list)  # e.g. ["ATA"]
     levels: list = field(default_factory=lambda: ["admin0"])  # and/or "admin1"
-    crosswalk_csv: str | None = None     # optional table of extra codes
+    crosswalk_csv: str | None = None     # optional table of extra codes, joined to the
+                                         # admin-0 units (e.g. reports/crosswalk_gaul2024_units.csv,
+                                         # or crosswalk_gaul2015_gaul2024_faostat.csv for giss_mask);
+                                         # its faostat_code column goes into the long table
     crosswalk_key: str = "gaul0_code"    # join column in crosswalk_csv
 
     # --- Folders ----------------------------------------------------------------
@@ -199,6 +202,15 @@ class Config:
 
     # --- Outputs ---------------------------------------------------------------
     make_maps: bool = True
+    coverage_tier_full: float = 0.8      # coverage_tier "full" if coverage >= this,
+    coverage_tier_moderate: float = 0.5  # "moderate" if >= this, otherwise "limited"
+    write_giss_csv: bool = True          # also write GISS-format <code>.csv files + data.zip
+    giss_csv_key: str = "faostat"        # file names: "faostat" (FAOSTAT code where the
+                                         # crosswalk gives one, else <unit key>_<code>),
+                                         # "gaul2024" (GAUL 2024 gaul0_code), "gaul2015"
+                                         # (GAUL 2015 code, configuration A)
+    giss_csv_placeholders: list = field(default_factory=list)  # codes written as all-missing
+                                         # files when absent (GISS writes 0.csv and 32.csv)
 
 
 def load_config(path: str | None, overrides: dict) -> Config:
@@ -256,6 +268,7 @@ def validate_config(cfg: Config) -> None:
                "border_rule": ("area_fraction", "full_cell"),
                "lat_weights": ("exact_area", "legacy_giss"),
                "period_rules": ("giss", "strict"),
+               "giss_csv_key": ("faostat", "gaul2024", "gaul2015"),
                "gistemp_format": ("netcdf", "giss_binary"),
                "qc_cell_scope": ("auto", "target", "all"),
                "weights_algorithm": ("scanline", "point_in_polygon")}
@@ -266,6 +279,8 @@ def validate_config(cfg: Config) -> None:
         raise ValueError("gistemp_format giss_binary needs gistemp_file (path of the binary)")
     if cfg.chunk_months < 1:
         raise ValueError("chunk_months must be >= 1")
+    if not 0 <= cfg.coverage_tier_moderate <= cfg.coverage_tier_full <= 1:
+        raise ValueError("need 0 <= coverage_tier_moderate <= coverage_tier_full <= 1")
     if cfg.boundary_source == "giss_mask":
         if not cfg.giss_mask_file:
             raise ValueError("boundary_source giss_mask needs giss_mask_file")
@@ -1188,10 +1203,6 @@ def build_units(features, fw: pd.DataFrame, grid: Grid, cfg: Config) -> dict:
         units["area_km2_full_cell"] = (w.groupby("unit")["cell_area_km2"].sum()
                                        .reindex(units[key]).fillna(0).round(1).values)
         units["weight_method"] = meth.reindex(units[key]).fillna("empty").values
-        if level == "admin0" and cfg.crosswalk_csv:
-            cw = pd.read_csv(cfg.crosswalk_csv)
-            units = units.merge(cw, left_on=key, right_on=cfg.crosswalk_key, how="left",
-                                suffixes=("", "_crosswalk"))
         units = units.sort_values(key).reset_index(drop=True)
         out[level] = (units, w)
         LOG.info("  %s: %d units, %d unit-cell weights", level, len(units), len(w))
@@ -1725,16 +1736,112 @@ def build_long_table(units, key, p_val, p_cov, p_flag, p_range, sub_units,
                         (p_flag[ui, yi, pi], "FLAGGED_CELLS"),
                         (sub_units[ui], "SUBGRID_UNIT")):
         flags[mask] = np.where(flags[mask] == "", label, flags[mask] + ";" + label)
+    cov = p_cov[ui, yi, pi]
     df = pd.DataFrame({
         key: units[key].values[ui], "year": years[yi],
         "period": [PERIODS[i][0] for i in pi], "period_type": [PERIODS[i][1] for i in pi],
         "element": "temperature_change", "unit": "degC",
-        "value": p_val[ui, yi, pi].round(3), "coverage": p_cov[ui, yi, pi].round(3),
+        "value": p_val[ui, yi, pi].round(3), "coverage": cov.round(3),
+        "coverage_tier": coverage_tier(cov, cfg),
         "qc_flags": flags,
     })
-    lookup = units.drop(columns=["n_features", "n_cells", "n_shared_cells", "area_km2_on_grid",
-                                 "area_km2_full_cell", "weight_method"], errors="ignore")
+    level_name = cfg.admin0_name_field if key == cfg.admin0_code_field else cfg.admin1_name_field
+    cols = [key, level_name, cfg.iso3_field, *(cfg.extra_admin0_fields if key == cfg.admin0_code_field else []),
+            cfg.admin0_code_field, cfg.admin0_name_field, "faostat_code"]
+    cols = [c for c in dict.fromkeys(cols) if c and c in units.columns]
+    lookup = units[cols].copy()
+    if "faostat_code" not in lookup:
+        lookup["faostat_code"] = pd.array([pd.NA] * len(lookup), dtype="Int64")
     return lookup.merge(df, on=key, how="right")
+
+
+def coverage_tier(cov: np.ndarray, cfg: Config) -> np.ndarray:
+    """full >= coverage_tier_full > moderate >= coverage_tier_moderate > limited."""
+    return np.where(cov >= cfg.coverage_tier_full, "full",
+                    np.where(cov >= cfg.coverage_tier_moderate, "moderate", "limited"))
+
+
+def attach_crosswalk(units: pd.DataFrame, key: str, cfg: Config) -> pd.DataFrame:
+    """Join cfg.crosswalk_csv to the admin-0 units (left join on key = crosswalk_key)."""
+    if not cfg.crosswalk_csv:
+        return units
+    cw = pd.read_csv(cfg.crosswalk_csv)
+    if cfg.crosswalk_key not in cw:
+        raise KeyError(f"crosswalk_key {cfg.crosswalk_key!r} not in {cfg.crosswalk_csv}")
+    cw = cw.drop_duplicates(cfg.crosswalk_key)
+    out = units.merge(cw, left_on=key, right_on=cfg.crosswalk_key, how="left",
+                      suffixes=("", "_crosswalk"))
+    if cfg.crosswalk_key != key and cfg.crosswalk_key in out:
+        out = out.drop(columns=cfg.crosswalk_key)
+    if "faostat_code" in out:
+        out["faostat_code"] = out["faostat_code"].astype("Int64")
+    n = int(out["faostat_code"].notna().sum()) if "faostat_code" in out else 0
+    LOG.info("  crosswalk %s: %d of %d units have a FAOSTAT code", Path(cfg.crosswalk_csv).name,
+             n, len(out))
+    return out
+
+
+GISS_CSV_COLUMNS = ["YEAR", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT",
+                    "NOV", "DEC", "D-J-F", "M-A-M", "J-J-A", "S-O-N", "metANN"]
+
+
+def giss_csv_name(row, key: str, cfg: Config) -> str:
+    """File stem for one unit under cfg.giss_csv_key."""
+    if cfg.giss_csv_key == "faostat":
+        fs = row.get("faostat_code")
+        if fs is not None and not pd.isna(fs):
+            return str(int(fs))
+        return f"{key}_{row[key]}"
+    if cfg.giss_csv_key == "gaul2024":
+        c = row.get("gaul2024_gaul0_code", row[key]) if key != "gaul0_code" else row[key]
+        return f"{key}_{row[key]}" if pd.isna(c) else str(int(c))
+    c = row.get("gaul2015_code", row.get("dominant_gaul2015_code"))
+    return f"{key}_{row[key]}" if c is None or pd.isna(c) else str(int(c))
+
+
+def write_giss_csvs(run_dir: Path, units: pd.DataFrame, key: str, p_val: np.ndarray,
+                    years: np.ndarray, n_published: int, cfg: Config) -> dict:
+    """
+    GISS-format files (as delivered to FAO): one <code>.csv per unit with header
+    YEAR,JAN..DEC,D-J-F,M-A-M,J-J-A,S-O-N,metANN, values rounded to 3 decimals and
+    written as Python floats (e.g. -0.62, 9999.0), missing = 9999.0, years from the
+    first year of the grid to the last full published year; zipped as data.zip.
+    """
+    import csv
+    import zipfile
+    out = run_dir / "giss_csv"
+    out.mkdir(parents=True, exist_ok=True)
+    for f in out.glob("*.csv"):
+        f.unlink()
+    n_full = n_published // 12
+    names, dup = {}, []
+    for k, row in enumerate(units.to_dict("records")):
+        stem = giss_csv_name(row, key, cfg)
+        if stem in names:
+            dup.append(stem)
+            stem = f"{stem}_dup_{row[key]}"
+        names[stem] = k
+    placeholders = [str(c) for c in cfg.giss_csv_placeholders if str(c) not in names]
+    for stem, k in list(names.items()) + [(c, None) for c in placeholders]:
+        with open(out / f"{stem}.csv", "w", newline="") as f:
+            wr = csv.writer(f, lineterminator="\n")
+            wr.writerow(GISS_CSV_COLUMNS)
+            for y in range(n_full):
+                if k is None:
+                    vals = [9999.0] * 17
+                else:
+                    v = p_val[k, y, :17]
+                    vals = [9999.0 if np.isnan(x) else float(np.round(x, 3)) for x in v]
+                wr.writerow([str(int(years[y]))] + vals)
+    with zipfile.ZipFile(run_dir / "data.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(out.glob("*.csv"), key=lambda q: q.name):
+            z.write(f, f.name)
+    if dup:
+        LOG.warning("GISS CSV names used by several units: %s", sorted(set(dup)))
+    LOG.info("Wrote %d GISS-format CSVs (key %s, %d placeholders) and data.zip",
+             len(names) + len(placeholders), cfg.giss_csv_key, len(placeholders))
+    return {"n_files": len(names) + len(placeholders), "duplicates": sorted(set(dup)),
+            "years": [int(years[0]), int(years[n_full - 1])] if n_full else []}
 
 
 # =============================================================================
@@ -1964,6 +2071,9 @@ def run(cfg: Config) -> Path:
         bnd, overlaps = qc_boundaries(features, fw, grid, cfg, read_stats)
         level_units = build_units(features, fw, grid, cfg)
     LOG.info("Border rule %s, latitude weights %s", cfg.border_rule, cfg.lat_weights)
+    if "admin0" in level_units:
+        u0, w0 = level_units["admin0"]
+        level_units["admin0"] = (attach_crosswalk(u0, cfg.admin0_code_field, cfg), w0)
 
     # --- Step 4: cell-level QC (needed before aggregation for FLAGGED_CELLS) -------
     # One streaming pass over the grid keeps only the target cells in memory.
@@ -2037,6 +2147,8 @@ def run(cfg: Config) -> Path:
         std_df.to_csv(run_dir / f"baseline_statistics_{level}.csv", index=False)
         units.to_csv(run_dir / f"units_{level}.csv", index=False)
         w.to_csv(run_dir / f"weights_{level}.csv.gz", index=False)
+        if cfg.write_giss_csv and level == "admin0":
+            giss_csv_info = write_giss_csvs(run_dir, units, key, p_val, years, grid.n_published, cfg)
 
         # Unit-level missing-data summary.
         y0 = cfg.output_start_year or int(years[0])
