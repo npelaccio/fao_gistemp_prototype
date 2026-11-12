@@ -1,0 +1,92 @@
+{
+  "counts": {
+    "AB": {
+      "n_countries": 253,
+      "mean_abs_diff_gt_0.05": 2,
+      "mean_abs_diff_gt_0.1": 0,
+      "mean_abs_diff_gt_0.2": 0,
+      "median_mean_abs_diff": 0.0041,
+      "max_mean_abs_diff": 0.0651,
+      "median_abs_trend_diff_per_decade": 0.0005,
+      "max_abs_trend_diff_per_decade": 0.0129
+    },
+    "BC": {
+      "n_countries": 252,
+      "mean_abs_diff_gt_0.05": 15,
+      "mean_abs_diff_gt_0.1": 2,
+      "mean_abs_diff_gt_0.2": 0,
+      "median_mean_abs_diff": 0.0113,
+      "max_mean_abs_diff": 0.1142,
+      "median_abs_trend_diff_per_decade": 0.001,
+      "max_abs_trend_diff_per_decade": 0.041
+    },
+    "AC": {
+      "n_countries": 251,
+      "mean_abs_diff_gt_0.05": 12,
+      "mean_abs_diff_gt_0.1": 2,
+      "mean_abs_diff_gt_0.2": 0,
+      "median_mean_abs_diff": 0.0122,
+      "max_mean_abs_diff": 0.1225,
+      "median_abs_trend_diff_per_decade": 0.0013,
+      "max_abs_trend_diff_per_decade": 0.041
+    },
+    "C_2deg": {
+      "n_countries": 252,
+      "mean_abs_diff_gt_0.05": 134,
+      "mean_abs_diff_gt_0.1": 67,
+      "mean_abs_diff_gt_0.2": 10,
+      "median_mean_abs_diff": 0.053,
+      "max_mean_abs_diff": 0.3755,
+      "median_abs_trend_diff_per_decade": 0.0149,
+      "max_abs_trend_diff_per_decade": 0.1122
+    },
+    "C_legacy": {
+      "max_mean_abs_diff": 0.0054,
+      "median_mean_abs_diff": 0.0,
+      "n_gt_0.01": 0
+    }
+  },
+  "check_A": {
+    "exact": true,
+    "n_reference_files": 277,
+    "n_values": 687514,
+    "n_values_diff_gt_tol": 0,
+    "n_missing_pattern_mismatch": 0,
+    "max_abs_diff_beyond_tol": 0.0,
+    "n_files_byte_identical": 277,
+    "files_only_in_A": [],
+    "problems": [],
+    "tolerance": 0.0015
+  },
+  "timing": {
+    "A": {
+      "reused": false,
+      "elapsed_s": 130.8,
+      "max_rss_gb_process": 4.53
+    },
+    "B": {
+      "reused": false,
+      "elapsed_s": 139.7,
+      "max_rss_gb_process": 5.07
+    },
+    "C": {
+      "reused": false,
+      "elapsed_s": 128.5,
+      "max_rss_gb_process": 5.07
+    },
+    "C_legacy": {
+      "reused": false,
+      "elapsed_s": 130.4,
+      "max_rss_gb_process": 5.07
+    },
+    "C_2deg": {
+      "reused": false,
+      "elapsed_s": 54.8,
+      "max_rss_gb_process": 5.07
+    }
+  },
+  "years": [
+    1961,
+    2025
+  ]
+}

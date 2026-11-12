@@ -1,0 +1,12 @@
+{
+  "exact": true,
+  "n_reference_files": 277,
+  "n_values": 687514,
+  "n_values_diff_gt_tol": 0,
+  "n_missing_pattern_mismatch": 0,
+  "max_abs_diff_beyond_tol": 0.0,
+  "n_files_byte_identical": 277,
+  "files_only_in_A": [],
+  "problems": [],
+  "tolerance": 0.0015
+}
