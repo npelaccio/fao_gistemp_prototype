@@ -1,0 +1,21 @@
+{
+  "current": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/faostat_data_2025.zip",
+  "previous": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/faostat_data_2024.zip",
+  "threshold_c": 0.1,
+  "n_files_current": 277,
+  "n_files_previous": 277,
+  "files_only_in_current": [],
+  "files_only_in_previous": [],
+  "n_values_compared": 518511,
+  "n_values_revised_gt_threshold": 129861,
+  "n_files_with_revisions_gt_threshold": 248,
+  "n_values_appeared": 6388,
+  "n_values_disappeared": 2350,
+  "max_abs_diff": 4.106,
+  "largest": {
+    "file": "20",
+    "year": 1887,
+    "column": "FEB",
+    "abs_diff": 4.106
+  }
+}

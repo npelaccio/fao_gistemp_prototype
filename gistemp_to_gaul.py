@@ -116,8 +116,10 @@ class Config:
     """All run parameters. Defaults reproduce the standard country-level run."""
 
     # --- Temperature input ----------------------------------------------------
-    gistemp_format: str = "netcdf"       # "netcdf" (public 2-degree file) or "giss_binary"
-                                         # (GISS 0.5-degree mkTsMap file; needs gistemp_file)
+    gistemp_format: str = "auto"         # "giss_binary" (GISS 0.5-degree mkTsMap file; needs
+                                         # gistemp_file), "netcdf" (public 2-degree file), or
+                                         # "auto": giss_binary if gistemp_file has the GISS
+                                         # record structure, otherwise netcdf
     giss_first_year: int = 1880          # first year of a giss_binary file (January)
     giss_missing_value: float = 9999.0   # missing-value code of a giss_binary file
     chunk_months: int = 60               # months read / aggregated at a time
@@ -195,10 +197,18 @@ class Config:
     qc_range_min_years: int = 30         # min. record length for range check
     qc_neighbor_threshold_c: float = 2.0 # max. difference to neighbour median
     qc_neighbor_min_valid: int = 3       # min. valid neighbours (of 8)
+    qc_neighbor_threshold_mode: str = "fixed"  # "fixed": qc_neighbor_threshold_c everywhere;
+                                         # "scaled_std": qc_neighbor_k x standard deviation of
+                                         # the cell's own anomalies in that calendar month
+                                         # (fixed threshold where < qc_range_min_years values)
+    qc_neighbor_k: float = 3.0
     qc_low_coverage_warn: float = 0.8    # warn below this data coverage
     qc_flagged_cell_share: float = 0.1   # unit flagged if flagged cells >= share
     qc_latest_drop_tol: float = 0.05     # latest-month completeness drop
     qc_overlap_tol: float = 0.02         # tolerated sum of fractions above 1
+    revision_previous: str | None = None # previous delivery (zip or folder of GISS-format
+                                         # <code>.csv, same file naming) for the revision check
+    qc_revision_threshold_c: float = 0.1 # flag revisions larger than this (degC)
 
     # --- Outputs ---------------------------------------------------------------
     make_maps: bool = True
@@ -230,9 +240,22 @@ def load_config(path: str | None, overrides: dict) -> Config:
     return cfg
 
 
+def is_giss_binary(path) -> bool:
+    """True if the file has the GISS 0.5-degree record structure (size and first marker)."""
+    p = Path(path)
+    if not p.is_file() or p.stat().st_size == 0 or p.stat().st_size % GISS_RECORD.itemsize:
+        return False
+    with open(p, "rb") as f:
+        return struct.unpack(">i", f.read(4))[0] == GISS_RECORD.itemsize - 8
+
+
 def apply_source_defaults(cfg: Config) -> None:
-    """With boundary_source giss_mask the units are GAUL 2015 codes: report them in
-    columns gaul2015_code / gaul2015_name unless the user chose other names."""
+    """Resolve gistemp_format "auto". With boundary_source giss_mask the units are GAUL 2015
+    codes: report them in columns gaul2015_code / gaul2015_name unless the user chose
+    other names."""
+    if cfg.gistemp_format == "auto":
+        cfg.gistemp_format = ("giss_binary" if cfg.gistemp_file and is_giss_binary(cfg.gistemp_file)
+                              else "netcdf")
     if cfg.boundary_source == "giss_mask":
         if cfg.admin0_code_field == "gaul0_code":
             cfg.admin0_code_field = "gaul2015_code"
@@ -269,7 +292,8 @@ def validate_config(cfg: Config) -> None:
                "lat_weights": ("exact_area", "legacy_giss"),
                "period_rules": ("giss", "strict"),
                "giss_csv_key": ("faostat", "gaul2024", "gaul2015"),
-               "gistemp_format": ("netcdf", "giss_binary"),
+               "qc_neighbor_threshold_mode": ("fixed", "scaled_std"),
+               "gistemp_format": ("auto", "netcdf", "giss_binary"),
                "qc_cell_scope": ("auto", "target", "all"),
                "weights_algorithm": ("scanline", "point_in_polygon")}
     for name, ok in choices.items():
@@ -1521,7 +1545,8 @@ def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None
     rows, n_valid_t, n_valid_all = [], [], []
     vmin, vmax, n_impl = np.inf, -np.inf, 0
     ti_, tj_ = target // nlon, target % nlon
-    thr, need = cfg.qc_neighbor_threshold_c, cfg.qc_neighbor_min_valid
+    need = cfg.qc_neighbor_min_valid
+    thr_cm = neighbour_thresholds(grid, target, cfg)      # (12, n_target)
     for t0 in range(0, grid.n_published, cfg.chunk_months):
         t1 = min(t0 + cfg.chunk_months, grid.n_published)
         d = grid.read(t0, t1).reshape(t1 - t0, -1)
@@ -1541,6 +1566,7 @@ def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None
         hi = np.take_along_axis(nb, np.clip(nvalid // 2, 0, 7)[..., None], axis=2)[..., 0]
         med = np.where(nvalid > 0, (lo + hi) / 2, np.nan).astype("float32")
         diff = x - med
+        thr = thr_cm[grid.months[t0:t1] - 1]                      # (t, n_target)
         f = (~np.isnan(x)) & (nvalid >= need) & (np.abs(np.nan_to_num(diff)) > thr)
         nb_flags[t0:t1] = f
         ti, ci = np.nonzero(f)
@@ -1549,10 +1575,11 @@ def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None
                 "year": grid.years[t0 + ti], "month": grid.months[t0 + ti],
                 "lat": grid.lat[ti_[ci]], "lon": grid.lon[tj_[ci]],
                 "value": x[ti, ci].round(3), "neighbour_median": med[ti, ci].round(3),
-                "difference_c": diff[ti, ci].round(3), "n_valid_neighbours": nvalid[ti, ci]}))
+                "difference_c": diff[ti, ci].round(3), "n_valid_neighbours": nvalid[ti, ci],
+                "threshold_c": thr[ti, ci].round(3)}))
     nb_df = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
         columns=["year", "month", "lat", "lon", "value", "neighbour_median",
-                 "difference_c", "n_valid_neighbours"])
+                 "difference_c", "n_valid_neighbours", "threshold_c"])
     npub = grid.n_published
     miss = pd.DataFrame({"year": grid.years[:npub], "month": grid.months[:npub],
                          "n_target_cells": n_unit_cells,
@@ -1571,6 +1598,36 @@ def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None
         "n_qc_cells": int(len(target)),
     }
     return {"X": X, "nb_flags": nb_flags, "nb_df": nb_df, "missing": miss, "structure": structure}
+
+
+def neighbour_thresholds(grid, target: np.ndarray, cfg: Config) -> np.ndarray:
+    """
+    Neighbour-check threshold per calendar month and target cell, (12, n_target).
+    "fixed": qc_neighbor_threshold_c. "scaled_std": qc_neighbor_k x the standard deviation
+    (ddof 1) of the cell's own anomalies in that calendar month over the whole record
+    (one extra pass over the grid); the fixed value where fewer than qc_range_min_years
+    values exist. Large in variable regions (e.g. the Arctic), small in stable ones.
+    """
+    fixed = np.full((12, len(target)), cfg.qc_neighbor_threshold_c, dtype="float32")
+    if cfg.qc_neighbor_threshold_mode == "fixed":
+        return fixed
+    s1 = np.zeros((12, len(target)))
+    s2 = np.zeros((12, len(target)))
+    n = np.zeros((12, len(target)))
+    for t0 in range(0, grid.n_published, cfg.chunk_months):
+        t1 = min(t0 + cfg.chunk_months, grid.n_published)
+        x = grid.read(t0, t1).reshape(t1 - t0, -1)[:, target].astype(np.float64)
+        ok = ~np.isnan(x)
+        x0 = np.where(ok, x, 0.0)
+        for k, m in enumerate(grid.months[t0:t1] - 1):
+            s1[m] += x0[k]
+            s2[m] += x0[k] ** 2
+            n[m] += ok[k]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        var = (s2 - s1 ** 2 / n) / (n - 1)
+    std = np.sqrt(np.clip(var, 0, None))
+    ok = n >= cfg.qc_range_min_years
+    return np.where(ok, cfg.qc_neighbor_k * std, fixed).astype("float32")
 
 
 def missing_summary(miss: pd.DataFrame, cfg: Config) -> dict:
@@ -1781,6 +1838,90 @@ def attach_crosswalk(units: pd.DataFrame, key: str, cfg: Config) -> pd.DataFrame
     return out
 
 
+def read_giss_csv_set(path) -> dict:
+    """{file stem: DataFrame} from a zip or folder of GISS-format CSVs ('._*' ignored)."""
+    import io
+    import zipfile
+    out = {}
+    path = Path(path)
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                base = Path(name).name
+                if base.startswith("._") or not base.endswith(".csv") or name.startswith("__MACOSX"):
+                    continue
+                out[base[:-4]] = pd.read_csv(io.BytesIO(z.read(name)))
+    else:
+        for f in sorted(path.glob("*.csv")):
+            if not f.name.startswith("._"):
+                out[f.stem] = pd.read_csv(f)
+    return out
+
+
+def revision_check(current, previous, threshold: float = 0.1) -> dict:
+    """
+    Compare two GISS-format deliveries file by file (same file names), year by year and
+    column by column (12 months, 4 seasons, metANN), over the years present in both.
+    Returns tables:
+      values  : every value revised by more than `threshold` (and every value that
+                appeared or disappeared), with previous, current and difference
+      by_unit : per file: values compared, revised, max |diff| (all columns / metANN),
+                year and column of the largest revision
+      summary : overall counts
+    """
+    cur, prev = read_giss_csv_set(current), read_giss_csv_set(previous)
+    rows, per = [], []
+    cols = GISS_CSV_COLUMNS[1:]
+    for stem in sorted(set(cur) & set(prev), key=lambda x: (len(x), x)):
+        a, b = prev[stem].set_index("YEAR"), cur[stem].set_index("YEAR")
+        yrs = a.index.intersection(b.index)
+        A, B = a.loc[yrs, cols].values.astype(float), b.loc[yrs, cols].values.astype(float)
+        ma, mb = A == 9999.0, B == 9999.0
+        both = ~ma & ~mb
+        d = np.where(both, B - A, np.nan)
+        big = both & (np.abs(np.nan_to_num(d)) > threshold)
+        changed = ma != mb
+        yi, ci = np.nonzero(big | changed)
+        if yi.size:
+            rows.append(pd.DataFrame({
+                "file": stem, "year": yrs[yi], "column": [cols[k] for k in ci],
+                "previous": np.where(ma[yi, ci], np.nan, A[yi, ci]),
+                "current": np.where(mb[yi, ci], np.nan, B[yi, ci]),
+                "difference": d[yi, ci],
+                "kind": np.where(changed[yi, ci], np.where(ma[yi, ci], "appeared", "disappeared"),
+                                 "revised")}))
+        absd = np.abs(d)
+        rec = {"file": stem, "n_compared": int(both.sum()), "n_revised_gt_threshold": int(big.sum()),
+               "n_appeared": int((ma & ~mb).sum()), "n_disappeared": int((~ma & mb).sum()),
+               "max_abs_diff": float(np.nanmax(absd)) if both.any() else np.nan,
+               "mean_abs_diff": float(np.nanmean(absd)) if both.any() else np.nan,
+               "max_abs_diff_metANN": float(np.nanmax(absd[:, -1])) if both[:, -1].any() else np.nan}
+        if both.any():
+            k = np.nanargmax(absd)
+            rec["year_of_max"], rec["column_of_max"] = int(yrs[k // len(cols)]), cols[k % len(cols)]
+        else:
+            rec["year_of_max"], rec["column_of_max"] = pd.NA, None
+        per.append(rec)
+    vals = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
+        columns=["file", "year", "column", "previous", "current", "difference", "kind"])
+    by = pd.DataFrame(per)
+    summ = {"current": str(current), "previous": str(previous), "threshold_c": threshold,
+            "n_files_current": len(cur), "n_files_previous": len(prev),
+            "files_only_in_current": sorted(set(cur) - set(prev)),
+            "files_only_in_previous": sorted(set(prev) - set(cur)),
+            "n_values_compared": int(by.n_compared.sum()) if len(by) else 0,
+            "n_values_revised_gt_threshold": int(by.n_revised_gt_threshold.sum()) if len(by) else 0,
+            "n_files_with_revisions_gt_threshold": int((by.n_revised_gt_threshold > 0).sum()) if len(by) else 0,
+            "n_values_appeared": int(by.n_appeared.sum()) if len(by) else 0,
+            "n_values_disappeared": int(by.n_disappeared.sum()) if len(by) else 0,
+            "max_abs_diff": float(by.max_abs_diff.max()) if len(by) else None}
+    if len(by) and by.max_abs_diff.notna().any():
+        top = by.loc[by.max_abs_diff.idxmax()]
+        summ["largest"] = {"file": top.file, "year": int(top.year_of_max),
+                           "column": top.get("column_of_max"), "abs_diff": float(top.max_abs_diff)}
+    return {"values": vals, "by_unit": by, "summary": summ}
+
+
 GISS_CSV_COLUMNS = ["YEAR", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT",
                     "NOV", "DEC", "D-J-F", "M-A-M", "J-J-A", "S-O-N", "metANN"]
 
@@ -1942,8 +2083,10 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
     m = ax.pcolormesh(grid.lon_edges, grid.lat_edges, np.ma.masked_equal(cell_flag_freq, 0),
                       cmap="magma_r", shading="flat")
     ax.set_aspect("equal"); ax.set_xlim(-180, 180); ax.set_ylim(-90, 90)
+    thr_txt = (f"{cfg.qc_neighbor_k:g} x cell std" if cfg.qc_neighbor_threshold_mode == "scaled_std"
+               else f"{cfg.qc_neighbor_threshold_c} degC")
     ax.set_title(f"{label}: share of published months flagged by the neighbour check "
-                 f"(>{cfg.qc_neighbor_threshold_c} degC from neighbour median)")
+                 f"(> {thr_txt} from neighbour median)")
     fig.colorbar(m, ax=ax, shrink=0.6, label="share of months")
     fig.tight_layout(); fig.savefig(run_dir / "map_qc_neighbour_flag_frequency.png", dpi=150)
     plt.close(fig)
@@ -1954,10 +2097,11 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
 # =============================================================================
 
 def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
-                    unit_qc: dict, label):
+                    unit_qc: dict, label, revisions: dict | None = None):
     """Human-readable QC summary (Markdown) plus a machine-readable JSON."""
     summary = {"structure": s_struct, "missing_grid": s_missing, "boundaries": bnd,
                "n_cell_range_flags": n_range, "n_cell_neighbour_flags": n_nb,
+               "revisions": revisions,
                "units": {lvl: {k: v for k, v in d.items() if not isinstance(v, pd.DataFrame)}
                          for lvl, d in unit_qc.items()}}
     (run_dir / "qc_summary.json").write_text(json.dumps(summary, indent=2, default=str))
@@ -1995,7 +2139,11 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
           "(`qc_cell_range_flags.csv`). Under ongoing warming recent record highs are expected; "
           "these are flagged for review, not rejected.", "",
           "## 5. Disagreement with neighbouring cells", "",
-          f"Cells more than {cfg.qc_neighbor_threshold_c} degC from the median of >= "
+          (f"Threshold mode scaled_std: {cfg.qc_neighbor_k} x the standard deviation of each cell's "
+           f"own anomalies in that calendar month (fixed {cfg.qc_neighbor_threshold_c} degC where the "
+           "record is too short). " if cfg.qc_neighbor_threshold_mode == "scaled_std" else "") +
+          (f"Cells further than the threshold from the median of >= " if cfg.qc_neighbor_threshold_mode
+           == "scaled_std" else f"Cells more than {cfg.qc_neighbor_threshold_c} degC from the median of >= ") +
           f"{cfg.qc_neighbor_min_valid} valid neighbours: **{n_nb}** flagged cell-months "
           "(`qc_cell_neighbour_flags.csv`, map `map_qc_neighbour_flag_frequency.png`). "
           f"Unit values get FLAGGED_CELLS when flagged cells make up >= "
@@ -2005,7 +2153,20 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
     L += ["", "## 7. Flag counts in the output tables", ""]
     for lvl, d in unit_qc.items():
         L += [f"- {lvl}: " + ", ".join(f"{k} = {v}" for k, v in d["flag_counts"].items())]
-    L += ["", "## 8. Parameters", "", "```json", json.dumps(asdict(cfg), indent=2), "```", ""]
+    L += ["", "## 8. Revisions against the previous delivery", ""]
+    if revisions:
+        r = revisions
+        L += [f"- Previous delivery: `{r['previous']}`; threshold {r['threshold_c']} degC",
+              f"- Values compared: {r['n_values_compared']:,}; revised by more than the threshold: "
+              f"**{r['n_values_revised_gt_threshold']:,}** in {r['n_files_with_revisions_gt_threshold']} files",
+              f"- Values that appeared / disappeared: {r['n_values_appeared']} / {r['n_values_disappeared']}",
+              f"- Files only in this run / only in the previous delivery: "
+              f"{len(r['files_only_in_current'])} / {len(r['files_only_in_previous'])}",
+              f"- Largest revision: {r.get('largest')}",
+              "- Details: `qc_revisions.csv` (each flagged value), `qc_revisions_by_unit.csv`"]
+    else:
+        L += ["Not run (set revision_previous to a previous delivery)."]
+    L += ["", "## 9. Parameters", "", "```json", json.dumps(asdict(cfg), indent=2), "```", ""]
     (run_dir / "qc_report.md").write_text("\n".join(L), encoding="utf-8")
 
 
@@ -2098,6 +2259,7 @@ def run(cfg: Config) -> Path:
     n_years = len(grid.years) // 12
     years = grid.years[::12]
     results, unit_qc = {}, {}
+    revision_summary = None
     for level, (units, w) in level_units.items():
         key = cfg.admin0_code_field if level == "admin0" else cfg.admin1_code_field
         LOG.info("Aggregating %s (%d units)...", level, len(units))
@@ -2148,7 +2310,14 @@ def run(cfg: Config) -> Path:
         units.to_csv(run_dir / f"units_{level}.csv", index=False)
         w.to_csv(run_dir / f"weights_{level}.csv.gz", index=False)
         if cfg.write_giss_csv and level == "admin0":
-            giss_csv_info = write_giss_csvs(run_dir, units, key, p_val, years, grid.n_published, cfg)
+            write_giss_csvs(run_dir, units, key, p_val, years, grid.n_published, cfg)
+            if cfg.revision_previous:
+                LOG.info("Revision check against %s", cfg.revision_previous)
+                rev = revision_check(run_dir / "giss_csv", cfg.revision_previous,
+                                     cfg.qc_revision_threshold_c)
+                rev["values"].to_csv(run_dir / "qc_revisions.csv", index=False)
+                rev["by_unit"].to_csv(run_dir / "qc_revisions_by_unit.csv", index=False)
+                revision_summary = rev["summary"]
 
         # Unit-level missing-data summary.
         y0 = cfg.output_start_year or int(years[0])
@@ -2199,7 +2368,7 @@ def run(cfg: Config) -> Path:
         freq = freq.reshape(len(grid.lat), len(grid.lon))
         make_maps(features, level_units, results, grid, freq, cfg, run_dir, label)
     write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd,
-                    len(range_df), len(nb_df), unit_qc, label)
+                    len(range_df), len(nb_df), unit_qc, label, revision_summary)
     prov["elapsed_s"] = round(time.time() - t_start, 1)
     (run_dir / "provenance.json").write_text(json.dumps(prov, indent=2, default=str))
     LOG.info("Done in %.1f s. Outputs in %s", prov["elapsed_s"], run_dir)
