@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
@@ -1952,8 +1952,9 @@ def write_giss_csvs(run_dir: Path, units: pd.DataFrame, key: str, p_val: np.ndar
     import zipfile
     out = run_dir / "giss_csv"
     out.mkdir(parents=True, exist_ok=True)
-    for f in out.glob("*.csv"):
-        f.unlink()
+    for f in out.glob("*.csv"):           # macOS '._*' metadata files vanish with their file
+        if not f.name.startswith("._"):
+            f.unlink(missing_ok=True)
     n_full = n_published // 12
     names, dup = {}, []
     for k, row in enumerate(units.to_dict("records")):
@@ -1976,7 +1977,8 @@ def write_giss_csvs(run_dir: Path, units: pd.DataFrame, key: str, p_val: np.ndar
                 wr.writerow([str(int(years[y]))] + vals)
     with zipfile.ZipFile(run_dir / "data.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(out.glob("*.csv"), key=lambda q: q.name):
-            z.write(f, f.name)
+            if not f.name.startswith("._"):
+                z.write(f, f.name)
     if dup:
         LOG.warning("GISS CSV names used by several units: %s", sorted(set(dup)))
     LOG.info("Wrote %d GISS-format CSVs (key %s, %d placeholders) and data.zip",

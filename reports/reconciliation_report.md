@@ -12,7 +12,7 @@ Period compared: 1961-2025 (metANN = meteorological year Dec-Nov, GISS period ru
 | C_legacy | GISS 0.5-degree binary | GAUL 2024 polygons | area_fraction | legacy_giss |
 | C_2deg | public 2-degree netCDF | GAUL 2024 polygons | area_fraction | exact_area |
 
-Run times: A 130.8 s, B 139.7 s, C 128.5 s, C_legacy 130.4 s, C_2deg 54.8 s
+Run times: A 113.8 s, B 114.8 s, C 113.3 s, C_legacy 113.9 s, C_2deg 28.8 s
 
 ## 1. Configuration A reproduces the GISS delivery
 

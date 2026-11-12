@@ -455,6 +455,8 @@ def test_giss_csv_writer_format():
                     -1.151, -0.4024]
     p[0, 1, 0] = -0.0004                                     # rounds to -0.0
     with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "giss_csv").mkdir()
+        (Path(tmp) / "giss_csv" / "._7.csv").write_bytes(b"\x00\x05")   # macOS metadata: ignored
         info = g.write_giss_csvs(Path(tmp), units, "gaul2015_code", p, np.array([1880, 1881, 1882]),
                                  30, cfg)                        # 30 months: 2 full years
         lines = (Path(tmp) / "giss_csv" / "7.csv").read_text().split("\n")
