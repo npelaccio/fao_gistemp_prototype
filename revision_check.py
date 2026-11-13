@@ -18,6 +18,7 @@ import pandas as pd
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / "pipeline"))      # the workflow lives in pipeline/
 import gistemp_to_gaul as g  # noqa: E402
 
 

@@ -1,0 +1,221 @@
+# GISTEMP to GAUL pipeline (v0.2.0)
+
+Python workflow that turns NASA GISS Surface Temperature Analysis (GISTEMP v4) gridded monthly
+anomalies into country values for the FAOSTAT *Temperature change on land* domain, with
+automated quality control and full provenance. Prepared by NASA GISS / Columbia (CCSR) for
+GISTEMP and FAO.
+
+This folder is self-contained: copy it anywhere and it runs. It holds only what is needed to
+produce the country values. The work that compared this method with the current GISS method
+(crosswalk construction, reconciliation, revision analysis) lives one level up, in the project
+folder, and is not needed to run the pipeline.
+
+## Quick start
+
+```bash
+conda env create -f environment.yml      # or: pip install -r requirements.txt
+conda activate gistemp-gaul
+cd pipeline                              # run from this folder (configs use relative paths)
+
+# the prototype method (GAUL 2024, area-fraction weights); edit the input paths in the config first
+python gistemp_to_gaul.py --config configs/prototype.json
+
+# the current GISS method, reproduced exactly (GAUL 2015 mask, full cells, legacy weights)
+python gistemp_to_gaul.py --config configs/giss_setup.json
+
+# any setting can be overridden on the command line
+python gistemp_to_gaul.py --config configs/prototype.json --set revision_previous='"path/to/last_year.zip"'
+
+# tests
+python tests/test_synthetic.py           # 20 end-to-end checks on synthetic data (about 1 min)
+python tests/test_pipeline.py            # 24 tests of the v0.2 features (about 2 min)
+```
+
+A full run on the GISS 0.5-degree binary takes about 2 minutes and needs about 3.5 GB of memory.
+Outputs go to `outputs/<run_label>/`.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `gistemp_to_gaul.py` | the workflow: readers, weights, aggregation, periods, QC, outputs |
+| `reproduce_giss_fao.py` | GISS's `read_binary.py` re-implemented; the pipeline uses two of its functions: `load_grid_data` (safe reading of the GISS mask) and `giss_table` (GISS period rules). Also runs on its own. |
+| `configs/prototype.json` | settings of the prototype run (paths on the development machine; edit them) |
+| `configs/giss_setup.json` | settings that reproduce the current GISS delivery exactly |
+| `config_default.json` | every setting with its default value |
+| `crosswalk/crosswalk_gaul2024_units.csv` | GAUL 2024 unit -> FAOSTAT area code (pending FAO review) |
+| `crosswalk/crosswalk_gaul2015_gaul2024_faostat.csv` | GAUL 2015 code -> GAUL 2024 code -> FAOSTAT code (used by `giss_setup`) |
+| `environment.yml`, `requirements.txt` | software environment |
+| `tests/` | `test_synthetic.py`, `test_pipeline.py` |
+| `CHANGELOG.md` | what changed in each version |
+
+## Inputs
+
+| Input | Used by | Notes |
+|---|---|---|
+| GISS 0.5-degree binary `out_data_ghcnv4_ersstv5.250` | `gistemp_file` | GISTEMP with 250 km smoothing, **land only** (despite the name). 1.8 GB; memory-mapped, never loaded whole. |
+| or the public 2-degree netCDF `gistemp250_GHCNv4.nc` | `gistemp_file` (or download) | same product on a coarser grid, `gistemp_format = netcdf` |
+| GAUL 2024 level 1 shapefile (`.shp .shx .dbf .prj .cpg`) | `boundaries` | prototype boundaries; units keyed on `gaul0_code` |
+| or the GISS mask `grid_data.npy` | `giss_mask_file` | GAUL 2015 codes per 0.5-degree cell; GISS setup only |
+| crosswalk table | `crosswalk_csv` | adds the FAOSTAT area code to every unit |
+
+## What the workflow does
+
+1. **Read the temperatures.** The binary is checked record by record (length markers, number of
+   months from the file size, month names in the first and last titles); `9999.0` means missing.
+2. **Define the units and the weight of every grid cell in each unit** (see the two choices below).
+3. **Average.** For each unit and month: value = sum(weight x temperature) / sum(weight), over the
+   cells that have data that month. Cells without data are left out (not counted as 0 degC).
+   `coverage` = share of the unit's weight that had data. A value is produced whenever any cell has
+   data, as GISS does; coverage is reported with every value instead of withholding values.
+4. **Seasons and years** (GISS rules, identical to `read_binary.py`): months rounded to 3 decimals;
+   DJF (with the previous December), MAM, JJA, SON = mean of the available months if at most 1 of
+   3 is missing; `metANN` (December to November) = mean of the 4 seasons if at most 1 is missing.
+   Extra period: calendar year = mean of all 12 months (all 12 needed). Periods that are not over
+   yet (e.g. a year still in progress) are not reported.
+5. **Quality control** (below), then outputs, maps, QC report and provenance record.
+
+### The two method choices
+
+**Boundaries** (`boundary_source`)
+
+* `shapefile` (prototype): country polygons, by default FAO GAUL 2024. The pipeline computes, for
+  every grid cell, which fraction of it lies inside each country.
+* `giss_mask` (GISS setup): GISS's file `grid_data.npy`, made years ago from FAO's 500 m GAUL 2015
+  raster. For each 0.5-degree cell it only lists which GAUL 2015 codes occur in the cell
+  (presence, no fractions).
+
+**Border cells** (`border_rule`) and **latitude weights** (`lat_weights`)
+
+| | prototype | GISS setup |
+|---|---|---|
+| `border_rule` | `area_fraction`: a cell half inside a country counts half | `full_cell`: every cell a country touches counts fully, for every country it touches |
+| `lat_weights` | `exact_area`: true area of the cell on the sphere | `legacy_giss`: `round(abs(cos(0.017453292 (lat + 0.25))), 4)`, the `read_binary.py` formula |
+
+### Area fractions by scanline rasterisation
+
+To know what fraction of a grid cell lies inside a polygon, the cell is covered with a regular
+lattice of sample points (`subsample` x `subsample` per cell, 10 x 10 by default, so 0.05-degree
+spacing on the 0.5-degree grid) and the points inside are counted, weighted by cos(latitude).
+"Scanline" is how the points are tested: instead of asking for each point "is it inside?"
+(slow for countries with millions of vertices), the code takes each row of points, finds where the
+polygon's edges cross that row, sorts the crossings, and fills the stretches between the 1st and
+2nd crossing, the 3rd and 4th, and so on. It gives exactly the same answer as testing every point,
+10 to 30 times faster. The old method is still available (`weights_algorithm = point_in_polygon`).
+
+## Configuration settings
+
+Every setting can be given in a JSON file (`--config`) or on the command line
+(`--set name=value`; the value is read as JSON when possible). Settings new in v0.2 are marked
+**new**.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| **Temperature input** | | |
+| `gistemp_format` **new** | `auto` | `giss_binary`, `netcdf`, or `auto` (binary if `gistemp_file` has the GISS record structure) |
+| `gistemp_file` | none | local temperature file; for `netcdf`, none = download `dataset` |
+| `giss_first_year` **new** | 1880 | first year (January) of a GISS binary |
+| `giss_missing_value` **new** | 9999.0 | missing-value code of a GISS binary |
+| `chunk_months` **new** | 60 | months read and averaged at a time (memory vs speed) |
+| `dataset`, `gistemp_url`, `gistemp_variable`, `max_cache_age_days` | `gistemp250`, none, none, 7 | netCDF download |
+| **Units and weights** | | |
+| `boundary_source` **new** | `shapefile` | `shapefile` (polygons) or `giss_mask` (`grid_data.npy`) |
+| `boundaries`, `boundary_encoding` | `data/GAUL_2024_L1.shp`, from `.cpg` | polygon layer |
+| `giss_mask_file` **new** | none | path of `grid_data.npy` (read only through `load_grid_data`) |
+| `giss_mask_names_csv`, `giss_mask_names_encoding` **new** | none, `latin-1` | optional GAUL 2015 names table |
+| `giss_mask_max_code` **new** | 214748 | valid mask codes are `0 < code <` this; others are no-data markers |
+| `border_rule` **new** | `area_fraction` | `area_fraction` or `full_cell` |
+| `lat_weights` **new** | `exact_area` | `exact_area` or `legacy_giss` |
+| `subsample` | 10 | sample points per cell side for the area fractions |
+| `weights_algorithm` **new** | `scanline` | `scanline` or `point_in_polygon`; same result |
+| `admin0_code_field`, `admin0_name_field`, `iso3_field`, `admin1_*`, `extra_admin0_fields`, `exclude_iso3`, `levels` | GAUL 2024 field names, `["admin0"]` | field names and levels (with `giss_mask`: `gaul2015_code`, `gaul2015_name`, admin0 only) |
+| `crosswalk_csv`, `crosswalk_key` | none, `gaul0_code` (the configs set `crosswalk/crosswalk_gaul2024_units.csv` on `gaul2024_gaul0_code`) | table joined to the units; its `faostat_code` column goes into the outputs |
+| **Statistics** | | |
+| `min_valid_coverage` (changed) | 0.0 | values with coverage below this are withheld; 0 = any data |
+| `period_rules` **new** | `giss` | `giss` or `strict` (v0.1: seasons need all 3 months, years all 12) |
+| `annual_min_months` | 12 | months needed for a calendar-year value |
+| `output_start_year` | 1951 | first year in the long table (GISS-format files always start with the first year of data) |
+| `baseline_start`, `baseline_end`, `baseline_min_years`, `rebaseline`, `std_ddof` | 1951, 1980, 20, false, 1 | baseline statistics |
+| **Quality control** | | |
+| `qc_cell_scope` **new** | `auto` | cells tested by the range and neighbour checks: `target` (cells in a unit), `all`, `auto` |
+| `qc_range_margin_c`, `qc_range_min_years` | 0.5, 30 | range check (see QC) |
+| `qc_neighbor_threshold_c`, `qc_neighbor_min_valid` | 2.0, 3 | neighbour check |
+| `qc_neighbor_threshold_mode` **new** | `fixed` | `fixed` or `scaled_std` |
+| `qc_neighbor_k` **new** | 3.0 | factor for `scaled_std` |
+| `revision_previous` **new** | none | previous delivery (zip or folder) to compare with |
+| `qc_revision_threshold_c` **new** | 0.1 | revisions larger than this are listed |
+| `qc_abs_plausible_c`, `qc_low_coverage_warn`, `qc_flagged_cell_share`, `qc_latest_drop_tol`, `qc_overlap_tol` | 20, 0.8, 0.1, 0.05, 0.02 | other checks (see QC) |
+| **Outputs** | | |
+| `coverage_tier_full`, `coverage_tier_moderate` **new** | 0.8, 0.5 | `full` >= 0.8 > `moderate` >= 0.5 > `limited` |
+| `write_giss_csv` **new** | true | GISS-format `<code>.csv` files + `data.zip` |
+| `giss_csv_key` **new** | `faostat` | file names: `faostat`, `gaul2024` or `gaul2015` |
+| `giss_csv_placeholders` **new** | `[]` | codes written as all-missing files if absent (GISS setup: `[0, 32]`) |
+| `make_maps`, `data_dir`, `out_dir`, `run_label` | true, `data`, `outputs`, automatic | |
+
+## Outputs (`outputs/<run_label>/`)
+
+| File | Content |
+|---|---|
+| `temperature_change_admin0_long.csv` | one row per country x year x period (see columns below) |
+| `giss_csv/<code>.csv`, `data.zip` | the files in the format delivered to FAO: `YEAR,JAN..DEC,D-J-F,M-A-M,J-J-A,S-O-N,metANN`, missing = `9999.0` |
+| `temperature_change_admin0_meteorological_year_wide.csv` | countries x years (metANN), for a quick look |
+| `units_admin0.csv` | one row per country: codes, names, number of cells, areas, crosswalk columns |
+| `weights_admin0.csv.gz` | the weight of every (country, cell) pair actually used |
+| `baseline_statistics_admin0.csv` | 1951-1980 mean and standard deviation per country and period |
+| `qc_report.md`, `qc_summary.json` | quality control summary (human / machine readable) |
+| `qc_*.csv` | QC details: missing data by month, per country, cell flags, boundary overlaps, revisions |
+| `map_*.png` | boundaries, latest metANN, where the neighbour check fires |
+| `provenance.json`, `run.log` | exactly what was run: file checksums, all settings, versions, timings |
+
+Columns of the long table: country code and name (and ISO3 / continent for GAUL 2024),
+`faostat_code` (blank if none), `year`, `period` (Jan..Dec, DJF, MAM, JJA, SON,
+Meteorological year, Calendar year), `period_type`, `element`, `unit` (degC), `value` (anomaly
+vs 1951-1980), `coverage` (0-1, share of the country's weight with data; for seasons and years
+the mean over their months, a missing month counting 0), `coverage_tier`, `qc_flags`
+(`LOW_COVERAGE` coverage below 0.8; `OUTSIDE_HIST_RANGE` record value for the country;
+`FLAGGED_CELLS` >= 10% of the weight comes from cells flagged by the cell checks;
+`SUBGRID_UNIT` country smaller than the sampling resolution).
+
+## Quality control
+
+| Check | What it does | Default |
+|---|---|---|
+| Structure | grid size and spacing, time axis, record markers, values above 20 degC in magnitude | |
+| Missing data | share of country cells with data in each month; warns if the latest month is clearly less complete than the previous 12 (a broken update) | 0.05 drop |
+| Range | for each cell and calendar month, flags a value that beats every other year's value by more than the margin (new record high or low) | margin 0.5 degC, >= 30 years |
+| Neighbours | flags a cell that differs from the median of its 8 neighbours by more than the threshold | 2 degC, >= 3 neighbours |
+| Propagation | a country value gets `FLAGGED_CELLS` when flagged cells carry >= 10% of its weight | |
+| Boundaries | empty or invalid geometries, duplicate codes, overlapping polygons, units smaller than a sample spacing; mask statistics for `giss_mask` | |
+| Revisions | compares this run's GISS-format files with a previous delivery; lists every value that moved more than 0.1 degC or appeared / disappeared | off until `revision_previous` is set |
+
+Flags mark values for review; no check ever changes or removes a value.
+
+## Known limitations
+
+* Today's boundaries are applied to the whole record (also true of the current GISS method).
+* The FAOSTAT codes for GAUL 2024 units come from FAO's GAUL 2015 table through a crosswalk; a
+  few cases need FAO's decision (Palestine, Azores and Madeira, US Minor Outlying Islands, the
+  former Netherlands Antilles, Akrotiri, Dekelia, Aland).
+* At 0.5 degree the range check flags at least one value in 54% of the cell x calendar-month
+  series: with a fixed 0.5 degC margin and about 146 years per series, the gap between the record
+  and the second-highest value exceeds the margin about half the time by chance. Scaling the margin
+  to each cell's own variability (1.5 x its standard deviation) would flag 2% of series. Flags never
+  change values.
+* The 0.5-degree binary is blocky: 88% of cells have exactly the value of their eastern neighbour
+  (runs of about 5 cells at the equator, 18 at 70N), consistent with values computed on larger
+  boxes and copied onto the 0.5-degree grid. The neighbour check therefore mostly compares a cell
+  with copies of itself and fires only where blocks meet. `scaled_std` (3 x the anomaly's own
+  standard deviation) is experimental and flags far less than the fixed 2 degC everywhere.
+* Station counts per country, uncertainty estimates and admin-1 outputs are not included.
+
+## Provenance and reproducibility
+
+Each run writes `provenance.json`: the script version and checksum, every setting, the SHA-256
+checksum of the temperature file and of the boundary file or mask, the first and last record
+titles of the binary, library versions and run time. With `configs/giss_setup.json` the pipeline
+reproduces the files GISS delivered to FAO in February 2026 byte for byte (277 of 277 files).
+
+## Dependencies
+
+numpy, pandas, matplotlib; xarray + netCDF4 only for netCDF input. Shapefiles are read by a
+built-in reader (no GDAL or geopandas). scipy is used only by `tests/test_synthetic.py`.

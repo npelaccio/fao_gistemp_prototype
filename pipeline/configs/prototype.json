@@ -1,0 +1,21 @@
+{
+  "gistemp_format": "giss_binary",
+  "gistemp_file": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/out_data_ghcnv4_ersstv5.250",
+  "period_rules": "giss",
+  "output_start_year": 1961,
+  "make_maps": true,
+  "data_dir": "cache",
+  "out_dir": "outputs",
+  "levels": [
+    "admin0"
+  ],
+  "write_giss_csv": true,
+  "boundary_source": "shapefile",
+  "boundaries": "/Volumes/Crucial X10/FAO/gistemp_gaul/data/GAUL_2024_L1.shp",
+  "border_rule": "area_fraction",
+  "lat_weights": "exact_area",
+  "giss_csv_key": "faostat",
+  "run_label": "prototype",
+  "crosswalk_csv": "crosswalk/crosswalk_gaul2024_units.csv",
+  "crosswalk_key": "gaul2024_gaul0_code"
+}

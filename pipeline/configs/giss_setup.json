@@ -1,0 +1,26 @@
+{
+  "gistemp_format": "giss_binary",
+  "gistemp_file": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/out_data_ghcnv4_ersstv5.250",
+  "period_rules": "giss",
+  "output_start_year": 1880,
+  "make_maps": true,
+  "data_dir": "cache",
+  "out_dir": "outputs",
+  "levels": [
+    "admin0"
+  ],
+  "write_giss_csv": true,
+  "boundary_source": "giss_mask",
+  "giss_mask_file": "/Volumes/Crucial X10/FAO/fao_giss_v4/work/grid_data.npy",
+  "giss_mask_names_csv": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/g2015_2014_0.csv",
+  "border_rule": "full_cell",
+  "lat_weights": "legacy_giss",
+  "giss_csv_key": "gaul2015",
+  "giss_csv_placeholders": [
+    0,
+    32
+  ],
+  "run_label": "giss_setup",
+  "crosswalk_csv": "crosswalk/crosswalk_gaul2015_gaul2024_faostat.csv",
+  "crosswalk_key": "gaul2015_code"
+}

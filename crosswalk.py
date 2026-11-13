@@ -54,6 +54,7 @@ import pandas as pd
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / "pipeline"))      # the workflow lives in pipeline/
 import gistemp_to_gaul as g  # noqa: E402
 
 # Codes FAO must decide on explicitly (expected merges; see task brief).
@@ -89,6 +90,8 @@ class CrosswalkConfig:
     name_similar_ratio: float = 0.8          # difflib ratio counted as the same name
     cache_dir: str = str(HERE / "cache")
     out_dir: str = str(HERE / "reports")
+    # the two crosswalk tables are also copied here, for the stand-alone pipeline folder
+    pipeline_copy_dir: str | None = str(HERE / "pipeline" / "crosswalk")
 
 
 def load_cfg(path: str | None, sets: list[str]) -> CrosswalkConfig:
@@ -612,6 +615,13 @@ def main(argv=None):
     rev.to_csv(out / "crosswalk_gaul2024_units.csv", index=False)
     write_review(cw, rev, cfg, out / "crosswalk_review.md", checks)
     (out / "crosswalk_config.json").write_text(json.dumps(asdict(cfg), indent=2))
+    if cfg.pipeline_copy_dir:
+        import shutil
+        dst = Path(cfg.pipeline_copy_dir)
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in ("crosswalk_gaul2015_gaul2024_faostat.csv", "crosswalk_gaul2024_units.csv"):
+            shutil.copyfile(out / name, dst / name)
+        print(f"Copied the crosswalk tables to {dst}")
     print("\n".join(checks))
     print(cw.match_type.value_counts().to_string())
     print(f"GAUL 2024 units without FAOSTAT code: {int(rev.faostat_code.isna().sum())} of {len(rev)}")

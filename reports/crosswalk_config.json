@@ -19,5 +19,6 @@
   "one_to_one_share": 0.9,
   "name_similar_ratio": 0.8,
   "cache_dir": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/cache",
-  "out_dir": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/reports"
+  "out_dir": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/reports",
+  "pipeline_copy_dir": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/pipeline/crosswalk"
 }

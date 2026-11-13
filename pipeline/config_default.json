@@ -30,7 +30,7 @@
   "levels": [
     "admin0"
   ],
-  "crosswalk_csv": "reports/crosswalk_gaul2024_units.csv",
+  "crosswalk_csv": "crosswalk/crosswalk_gaul2024_units.csv",
   "crosswalk_key": "gaul2024_gaul0_code",
   "data_dir": "data",
   "out_dir": "outputs",
