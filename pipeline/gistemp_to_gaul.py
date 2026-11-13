@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
@@ -193,15 +193,34 @@ class Config:
 
     # --- Quality control thresholds ---------------------------------------------
     qc_abs_plausible_c: float = 20.0     # |anomaly| above this is implausible
-    qc_range_margin_c: float = 0.5       # margin beyond historical range
+    # Range check: a value is flagged when it beats every other year of the same cell (or
+    # country) and calendar month by more than a margin.
+    qc_range_margin_mode: str = "scaled_std"  # "scaled_std": margin = qc_range_margin_k x the
+                                         # standard deviation of that cell and calendar month;
+                                         # "fixed": qc_range_margin_c everywhere (v0.1-v0.2)
+    qc_range_margin_k: float = 1.5
+    qc_range_margin_c: float = 0.5       # fixed margin (degC)
     qc_range_min_years: int = 30         # min. record length for range check
-    qc_neighbor_threshold_c: float = 2.0 # max. difference to neighbour median
+    qc_range_from_year: int | None = None  # flag only values from this year on (e.g. the
+                                         # year added since the last delivery); the whole
+                                         # record is still the reference. None = all years
+    # Neighbour check: a cell is flagged when it differs from the median of its 8
+    # neighbours by more than a threshold.
+    qc_neighbor_distance_km: float = 250.0  # neighbours this far away (rounded to whole cells,
+                                         # at least 1). GISTEMP values are box values copied
+                                         # onto the 0.5-degree grid, so adjacent cells are
+                                         # mostly copies; 250 km is about one box. 0 = the 8
+                                         # adjacent cells (v0.1-v0.2)
+    qc_neighbor_threshold_mode: str = "difference_std"  # "difference_std": qc_neighbor_k x the
+                                         # standard deviation of the cell's difference from its
+                                         # neighbour median in that calendar month; "fixed":
+                                         # qc_neighbor_threshold_c everywhere; "anomaly_std":
+                                         # qc_neighbor_k x the std of the cell's own anomalies
+                                         # (experimental; too loose, use k ~ 3)
+    qc_neighbor_k: float = 8.0
+    qc_neighbor_threshold_c: float = 2.0 # fixed threshold, and fallback where the record is
+                                         # shorter than qc_range_min_years
     qc_neighbor_min_valid: int = 3       # min. valid neighbours (of 8)
-    qc_neighbor_threshold_mode: str = "fixed"  # "fixed": qc_neighbor_threshold_c everywhere;
-                                         # "scaled_std": qc_neighbor_k x standard deviation of
-                                         # the cell's own anomalies in that calendar month
-                                         # (fixed threshold where < qc_range_min_years values)
-    qc_neighbor_k: float = 3.0
     qc_low_coverage_warn: float = 0.8    # warn below this data coverage
     qc_flagged_cell_share: float = 0.1   # unit flagged if flagged cells >= share
     qc_latest_drop_tol: float = 0.05     # latest-month completeness drop
@@ -292,7 +311,8 @@ def validate_config(cfg: Config) -> None:
                "lat_weights": ("exact_area", "legacy_giss"),
                "period_rules": ("giss", "strict"),
                "giss_csv_key": ("faostat", "gaul2024", "gaul2015"),
-               "qc_neighbor_threshold_mode": ("fixed", "scaled_std"),
+               "qc_neighbor_threshold_mode": ("fixed", "difference_std", "anomaly_std"),
+               "qc_range_margin_mode": ("fixed", "scaled_std"),
                "gistemp_format": ("auto", "netcdf", "giss_binary"),
                "qc_cell_scope": ("auto", "target", "all"),
                "weights_algorithm": ("scanline", "point_in_polygon")}
@@ -1506,16 +1526,32 @@ def qc_neighbors(grid: Grid, cfg: Config, chunk: int = 120) -> tuple[pd.DataFram
 # whole-grid functions above (qc_range_cells, qc_neighbors, qc_missing_grid,
 # aggregate); only the set of cells that are tested and stored differs.
 
-def neighbour_index(target: np.ndarray, nlat: int, nlon: int) -> np.ndarray:
-    """(n_target, 8) flat indices of the 8 neighbours (-1 beyond the poles; longitude wraps)."""
+def neighbour_steps(lat: np.ndarray, res_lat: float, res_lon: float, distance_km: float):
+    """Cells to step north/south and east/west to reach neighbours distance_km away
+    (at least 1; 1 and 1 when distance_km is 0). The east-west step grows toward the poles."""
+    if distance_km <= 0:
+        return np.ones(len(lat), np.int64), np.ones(len(lat), np.int64)
+    km = 111.2
+    di = max(1, int(round(distance_km / (km * res_lat))))
+    nlon = int(round(360 / res_lon))
+    coslat = np.maximum(np.cos(np.radians(lat)), 1e-6)
+    dj = np.clip(np.round(distance_km / (km * res_lon * coslat)), 1, nlon // 2).astype(np.int64)
+    return np.full(len(lat), di, np.int64), dj
+
+
+def neighbour_index(target: np.ndarray, nlat: int, nlon: int, step_i=None, step_j=None) -> np.ndarray:
+    """(n_target, 8) flat indices of the 8 neighbours, step_i rows and step_j columns away
+    (default: adjacent cells); -1 beyond the poles; longitude wraps."""
     i, j = target // nlon, target % nlon
+    si = np.ones_like(i) if step_i is None else step_i
+    sj = np.ones_like(j) if step_j is None else step_j
     out = np.full((len(target), 8), -1, dtype=np.int64)
     k = 0
     for di in (-1, 0, 1):
         for dj in (-1, 0, 1):
             if (di, dj) == (0, 0):
                 continue
-            ii, jj = i + di, (j + dj) % nlon
+            ii, jj = i + di * si, (j + dj * sj) % nlon
             ok = (ii >= 0) & (ii < nlat)
             out[ok, k] = ii[ok] * nlon + jj[ok]
             k += 1
@@ -1537,16 +1573,18 @@ def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None
         in_units = np.ones(len(target), dtype=bool)
     n_unit_cells = int(in_units.sum())
     nt, nlat, nlon = grid.n_time, len(grid.lat), len(grid.lon)
-    nbi = neighbour_index(target, nlat, nlon)
+    ti_, tj_ = target // nlon, target % nlon
+    si, sj = neighbour_steps(grid.lat[ti_], float(grid.lat[1] - grid.lat[0]),
+                             float(grid.lon[1] - grid.lon[0]), cfg.qc_neighbor_distance_km)
+    nbi = neighbour_index(target, nlat, nlon, si, sj)
     nb_missing = nbi < 0
     nbi = np.where(nb_missing, 0, nbi)
     X = np.full((nt, len(target)), np.nan, dtype="float32")
-    nb_flags = np.zeros((nt, len(target)), dtype=bool)
-    rows, n_valid_t, n_valid_all = [], [], []
+    DIF = np.full((nt, len(target)), np.nan, dtype="float32")   # cell - neighbour median
+    NV = np.zeros((nt, len(target)), dtype=np.int8)              # valid neighbours
+    n_valid_t, n_valid_all = [], []
     vmin, vmax, n_impl = np.inf, -np.inf, 0
-    ti_, tj_ = target // nlon, target % nlon
     need = cfg.qc_neighbor_min_valid
-    thr_cm = neighbour_thresholds(grid, target, cfg)      # (12, n_target)
     for t0 in range(0, grid.n_published, cfg.chunk_months):
         t1 = min(t0 + cfg.chunk_months, grid.n_published)
         d = grid.read(t0, t1).reshape(t1 - t0, -1)
@@ -1565,21 +1603,23 @@ def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None
         lo = np.take_along_axis(nb, np.clip((nvalid - 1) // 2, 0, 7)[..., None], axis=2)[..., 0]
         hi = np.take_along_axis(nb, np.clip(nvalid // 2, 0, 7)[..., None], axis=2)[..., 0]
         med = np.where(nvalid > 0, (lo + hi) / 2, np.nan).astype("float32")
-        diff = x - med
-        thr = thr_cm[grid.months[t0:t1] - 1]                      # (t, n_target)
-        f = (~np.isnan(x)) & (nvalid >= need) & (np.abs(np.nan_to_num(diff)) > thr)
-        nb_flags[t0:t1] = f
-        ti, ci = np.nonzero(f)
-        if ti.size:
-            rows.append(pd.DataFrame({
-                "year": grid.years[t0 + ti], "month": grid.months[t0 + ti],
-                "lat": grid.lat[ti_[ci]], "lon": grid.lon[tj_[ci]],
-                "value": x[ti, ci].round(3), "neighbour_median": med[ti, ci].round(3),
-                "difference_c": diff[ti, ci].round(3), "n_valid_neighbours": nvalid[ti, ci],
-                "threshold_c": thr[ti, ci].round(3)}))
-    nb_df = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
-        columns=["year", "month", "lat", "lon", "value", "neighbour_median",
-                 "difference_c", "n_valid_neighbours", "threshold_c"])
+        DIF[t0:t1] = np.where(nvalid >= need, x - med, np.nan)
+        NV[t0:t1] = nvalid
+    # Threshold of every value, then flags.
+    thr = neighbour_thresholds(X, DIF, grid.months, cfg)           # (n_time, n_target)
+    nb_flags = np.abs(np.nan_to_num(DIF)) > np.nan_to_num(thr, nan=np.inf)
+    ti, ci = np.nonzero(nb_flags)
+    if ti.size:
+        nb_df = pd.DataFrame({
+            "year": grid.years[ti], "month": grid.months[ti],
+            "lat": grid.lat[ti_[ci]], "lon": grid.lon[tj_[ci]],
+            "value": X[ti, ci].round(3), "neighbour_median": (X[ti, ci] - DIF[ti, ci]).round(3),
+            "difference_c": DIF[ti, ci].round(3), "n_valid_neighbours": NV[ti, ci],
+            "threshold_c": thr[ti, ci].round(3)})
+    else:
+        nb_df = pd.DataFrame(columns=["year", "month", "lat", "lon", "value", "neighbour_median",
+                                      "difference_c", "n_valid_neighbours", "threshold_c"])
+    del DIF, NV
     npub = grid.n_published
     miss = pd.DataFrame({"year": grid.years[:npub], "month": grid.months[:npub],
                          "n_target_cells": n_unit_cells,
@@ -1596,38 +1636,64 @@ def scan_grid(grid, target: np.ndarray, cfg: Config, in_units: np.ndarray | None
         "n_values_abs_gt_plausible": n_impl,
         "min_value": vmin, "max_value": vmax,
         "n_qc_cells": int(len(target)),
+        "neighbour_step_cells_north_south": int(si[0]) if len(si) else None,
+        "neighbour_step_cells_east_west_range": [int(sj.min()), int(sj.max())] if len(sj) else None,
     }
     return {"X": X, "nb_flags": nb_flags, "nb_df": nb_df, "missing": miss, "structure": structure}
 
 
-def neighbour_thresholds(grid, target: np.ndarray, cfg: Config) -> np.ndarray:
+def std_by_calendar_month(A: np.ndarray, months: np.ndarray, min_n: int) -> np.ndarray:
+    """(12, n_cols) sample standard deviation of A (n_time, n_cols) per calendar month,
+    NaN where fewer than min_n values."""
+    out = np.full((12, A.shape[1]), np.nan, dtype="float32")
+    for m in range(12):
+        x = A[months == m + 1].astype(np.float64)
+        n = (~np.isnan(x)).sum(axis=0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            sd = np.nanstd(x, axis=0, ddof=1)
+        out[m] = np.where(n >= min_n, sd, np.nan)
+    return out
+
+
+def loo_std_by_calendar_month(A: np.ndarray, months: np.ndarray, min_n: int) -> np.ndarray:
     """
-    Neighbour-check threshold per calendar month and target cell, (12, n_target).
-    "fixed": qc_neighbor_threshold_c. "scaled_std": qc_neighbor_k x the standard deviation
-    (ddof 1) of the cell's own anomalies in that calendar month over the whole record
-    (one extra pass over the grid); the fixed value where fewer than qc_range_min_years
-    values exist. Large in variable regions (e.g. the Arctic), small in stable ones.
+    Leave-one-out sample standard deviation for every value of A (n_time, n_cols): the std of
+    the OTHER values of the same column and calendar month, so an outlier cannot inflate the
+    spread it is judged against. NaN where A is NaN or fewer than min_n other values exist.
     """
-    fixed = np.full((12, len(target)), cfg.qc_neighbor_threshold_c, dtype="float32")
-    if cfg.qc_neighbor_threshold_mode == "fixed":
-        return fixed
-    s1 = np.zeros((12, len(target)))
-    s2 = np.zeros((12, len(target)))
-    n = np.zeros((12, len(target)))
-    for t0 in range(0, grid.n_published, cfg.chunk_months):
-        t1 = min(t0 + cfg.chunk_months, grid.n_published)
-        x = grid.read(t0, t1).reshape(t1 - t0, -1)[:, target].astype(np.float64)
+    out = np.full(A.shape, np.nan, dtype="float32")
+    for m in range(1, 13):
+        idx = np.flatnonzero(months[:len(A)] == m)
+        x = A[idx].astype(np.float64)
         ok = ~np.isnan(x)
         x0 = np.where(ok, x, 0.0)
-        for k, m in enumerate(grid.months[t0:t1] - 1):
-            s1[m] += x0[k]
-            s2[m] += x0[k] ** 2
-            n[m] += ok[k]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        var = (s2 - s1 ** 2 / n) / (n - 1)
-    std = np.sqrt(np.clip(var, 0, None))
-    ok = n >= cfg.qc_range_min_years
-    return np.where(ok, cfg.qc_neighbor_k * std, fixed).astype("float32")
+        n, s1, s2 = ok.sum(axis=0), x0.sum(axis=0), (x0 ** 2).sum(axis=0)
+        n1 = n - 1                                           # values left after removing one
+        with np.errstate(invalid="ignore", divide="ignore"):
+            var = (s2 - x0 ** 2 - (s1 - x0) ** 2 / n1) / (n1 - 1)
+        sd = np.sqrt(np.clip(var, 0, None))
+        out[idx] = np.where(ok & (n1 >= min_n), sd, np.nan)
+    return out
+
+
+def neighbour_thresholds(X: np.ndarray, DIF: np.ndarray, months: np.ndarray, cfg: Config) -> np.ndarray:
+    """
+    Neighbour-check threshold for every value (n_time, n_target):
+      fixed          : qc_neighbor_threshold_c
+      difference_std : qc_neighbor_k x the standard deviation of the cell's difference from
+                       its neighbour median in the same calendar month of the other years
+                       (how much it normally disagrees with its neighbours)
+      anomaly_std    : qc_neighbor_k x the standard deviation of the cell's own anomalies in
+                       the same calendar month of the other years
+    Leave-one-out, so a large value cannot raise its own threshold. The fixed value is used
+    where fewer than qc_range_min_years other values exist.
+    """
+    if cfg.qc_neighbor_threshold_mode == "fixed":
+        return np.full(X.shape, cfg.qc_neighbor_threshold_c, dtype="float32")
+    src = DIF if cfg.qc_neighbor_threshold_mode == "difference_std" else X
+    sd = loo_std_by_calendar_month(src, months, cfg.qc_range_min_years)
+    return np.where(np.isnan(sd), cfg.qc_neighbor_threshold_c, cfg.qc_neighbor_k * sd).astype("float32")
 
 
 def missing_summary(miss: pd.DataFrame, cfg: Config) -> dict:
@@ -1637,9 +1703,24 @@ def missing_summary(miss: pd.DataFrame, cfg: Config) -> dict:
             "latest_month_incomplete": bool(ref - latest > cfg.qc_latest_drop_tol)}
 
 
+def range_margin(d: np.ndarray, cfg: Config, axis: int = 0):
+    """Margin of the range check: fixed, or qc_range_margin_k x the standard deviation of
+    the values along `axis` (the years) for each cell / unit and calendar month / period."""
+    if cfg.qc_range_margin_mode == "fixed":
+        return cfg.qc_range_margin_c
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return cfg.qc_range_margin_k * np.nanstd(d, axis=axis, ddof=1)
+
+
 def qc_range_target(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
                     block: int = 20000) -> tuple[pd.DataFrame, np.ndarray]:
-    """qc_range_cells on the target cells only, processed in blocks of cells."""
+    """
+    Range check on the target cells, processed in blocks of cells. For each cell and
+    calendar month a value is flagged when it beats every other year by more than the
+    margin (record high: above_max; record low: below_min). With qc_range_margin_mode
+    "fixed" this equals qc_range_cells. Only values from qc_range_from_year on are flagged.
+    """
     nt, n = X.shape
     n_y = nt // 12
     nlon = len(grid.lon)
@@ -1653,9 +1734,13 @@ def qc_range_target(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
         take = lambda k: np.take_along_axis(s, np.clip(k, 0, n_y - 1)[None], axis=0)[0]
         mx1, mx2, mn1, mn2 = take(cnt - 1), take(cnt - 2), s[0], s[1]
         ok = cnt >= cfg.qc_range_min_years + 1
+        margin = range_margin(d, cfg, axis=0)
         with np.errstate(invalid="ignore"):
-            hi = ok & (d == mx1) & (mx1 - mx2 > cfg.qc_range_margin_c)
-            lo = ok & (d == mn1) & (mn2 - mn1 > cfg.qc_range_margin_c)
+            hi = ok & (d == mx1) & (mx1 - mx2 > margin)
+            lo = ok & (d == mn1) & (mn2 - mn1 > margin)
+        if cfg.qc_range_from_year is not None:
+            early = (grid.years[::12] < cfg.qc_range_from_year)[:, None, None]
+            hi, lo = hi & ~early, lo & ~early
         flags[:, c0:c1] = (hi | lo).reshape(nt, c1 - c0)
         yi, mi, ci = np.nonzero(hi | lo)
         if yi.size:
@@ -1665,8 +1750,10 @@ def qc_range_target(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
                 "lat": grid.lat[cell // nlon], "lon": grid.lon[cell % nlon],
                 "value": d[yi, mi, ci].round(3),
                 "direction": np.where(hi[yi, mi, ci], "above_max", "below_min"),
-                "other_values_bound": np.where(hi[yi, mi, ci], mx2[mi, ci], mn2[mi, ci]).round(3)}))
-    cols = ["year", "month", "lat", "lon", "value", "direction", "other_values_bound", "exceedance_c"]
+                "other_values_bound": np.where(hi[yi, mi, ci], mx2[mi, ci], mn2[mi, ci]).round(3),
+                "margin_c": np.round(np.broadcast_to(margin, mx1.shape)[mi, ci], 3)}))
+    cols = ["year", "month", "lat", "lon", "value", "direction", "other_values_bound", "margin_c",
+            "exceedance_c"]
     if not rows:
         return pd.DataFrame(columns=cols), flags
     df = pd.concat(rows, ignore_index=True)
@@ -1713,18 +1800,22 @@ def aggregate_pairs(X: np.ndarray, flags: np.ndarray, pu: np.ndarray, pt: np.nda
     return {"value": val, "coverage": cov, "flag_share": share}
 
 
-def qc_unit_range(p: np.ndarray, cfg: Config) -> np.ndarray:
-    """Leave-one-out historical range check on unit series, (unit, year, period)."""
+def qc_unit_range(p: np.ndarray, cfg: Config, years: np.ndarray | None = None) -> np.ndarray:
+    """Range check on unit series (unit, year, period), same rule as the cell check."""
     n_y = p.shape[1]
     n = (~np.isnan(p)).sum(axis=1)
     s = np.sort(p, axis=1)
     take = lambda k: np.take_along_axis(s, np.clip(k, 0, n_y - 1)[:, None, :], axis=1)[:, 0, :]
     mx1, mx2, mn1, mn2 = take(n - 1), take(n - 2), s[:, 0, :], s[:, 1, :]
     ok = (n >= cfg.qc_range_min_years + 1)[:, None, :]
+    margin = range_margin(p, cfg, axis=1)
     with np.errstate(invalid="ignore"):
-        hi = ok & (p == mx1[:, None, :]) & ((mx1 - mx2) > cfg.qc_range_margin_c)[:, None, :]
-        lo = ok & (p == mn1[:, None, :]) & ((mn2 - mn1) > cfg.qc_range_margin_c)[:, None, :]
-    return hi | lo
+        hi = ok & (p == mx1[:, None, :]) & ((mx1 - mx2) > margin)[:, None, :]
+        lo = ok & (p == mn1[:, None, :]) & ((mn2 - mn1) > margin)[:, None, :]
+    out = hi | lo
+    if cfg.qc_range_from_year is not None and years is not None:
+        out &= (np.asarray(years) >= cfg.qc_range_from_year)[None, :, None]
+    return out
 
 
 def qc_boundaries(features, fw: pd.DataFrame, grid: Grid, cfg: Config, read_stats: dict) -> tuple[dict, pd.DataFrame]:
@@ -2085,10 +2176,9 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
     m = ax.pcolormesh(grid.lon_edges, grid.lat_edges, np.ma.masked_equal(cell_flag_freq, 0),
                       cmap="magma_r", shading="flat")
     ax.set_aspect("equal"); ax.set_xlim(-180, 180); ax.set_ylim(-90, 90)
-    thr_txt = (f"{cfg.qc_neighbor_k:g} x cell std" if cfg.qc_neighbor_threshold_mode == "scaled_std"
-               else f"{cfg.qc_neighbor_threshold_c} degC")
+    thr_txt = neighbour_rule_text(cfg)
     ax.set_title(f"{label}: share of published months flagged by the neighbour check "
-                 f"(> {thr_txt} from neighbour median)")
+                 f"\n({thr_txt})", fontsize=10)
     fig.colorbar(m, ax=ax, shrink=0.6, label="share of months")
     fig.tight_layout(); fig.savefig(run_dir / "map_qc_neighbour_flag_frequency.png", dpi=150)
     plt.close(fig)
@@ -2097,6 +2187,26 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
 # =============================================================================
 # 13. QC REPORT
 # =============================================================================
+
+def range_rule_text(cfg: Config) -> str:
+    m = (f"{cfg.qc_range_margin_k:g} x the standard deviation of that cell and calendar month"
+         if cfg.qc_range_margin_mode == "scaled_std" else f"{cfg.qc_range_margin_c} degC")
+    since = (f"; only values from {cfg.qc_range_from_year} on are flagged"
+             if cfg.qc_range_from_year is not None else "")
+    return (f"a value beating every other year of the same cell and calendar month by more than {m} "
+            f"(records of >= {cfg.qc_range_min_years} years){since}")
+
+
+def neighbour_rule_text(cfg: Config) -> str:
+    where = ("the 8 adjacent cells" if cfg.qc_neighbor_distance_km <= 0
+             else f"the 8 cells about {cfg.qc_neighbor_distance_km:g} km away")
+    thr = {"fixed": f"{cfg.qc_neighbor_threshold_c} degC",
+           "difference_std": f"{cfg.qc_neighbor_k:g} x the standard deviation of the cell's difference "
+                             "from its neighbour median in that calendar month",
+           "anomaly_std": f"{cfg.qc_neighbor_k:g} x the standard deviation of the cell's own anomalies "
+                          "in that calendar month"}[cfg.qc_neighbor_threshold_mode]
+    return f"more than {thr} from the median of {where}"
+
 
 def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
                     unit_qc: dict, label, revisions: dict | None = None):
@@ -2136,20 +2246,15 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
               f"of {d['n_possible_months']}",
               f"- Details per unit: `qc_units_{lvl}.csv`", ""]
     L += ["## 4. Values outside the historically observed range", "",
-          f"Cell level (leave-one-out, same calendar month, margin {cfg.qc_range_margin_c} degC, "
-          f">= {cfg.qc_range_min_years} years of record): **{n_range}** flagged cell-months "
-          "(`qc_cell_range_flags.csv`). Under ongoing warming recent record highs are expected; "
-          "these are flagged for review, not rejected.", "",
+          f"Rule: {range_rule_text(cfg)}. Cell level: **{n_range}** flagged cell-months "
+          "(`qc_cell_range_flags.csv`; country level: `OUTSIDE_HIST_RANGE` in the long table). "
+          "Under ongoing warming recent record highs are expected; these are flagged for review, "
+          "not rejected.", "",
           "## 5. Disagreement with neighbouring cells", "",
-          (f"Threshold mode scaled_std: {cfg.qc_neighbor_k} x the standard deviation of each cell's "
-           f"own anomalies in that calendar month (fixed {cfg.qc_neighbor_threshold_c} degC where the "
-           "record is too short). " if cfg.qc_neighbor_threshold_mode == "scaled_std" else "") +
-          (f"Cells further than the threshold from the median of >= " if cfg.qc_neighbor_threshold_mode
-           == "scaled_std" else f"Cells more than {cfg.qc_neighbor_threshold_c} degC from the median of >= ") +
-          f"{cfg.qc_neighbor_min_valid} valid neighbours: **{n_nb}** flagged cell-months "
-          "(`qc_cell_neighbour_flags.csv`, map `map_qc_neighbour_flag_frequency.png`). "
-          f"Unit values get FLAGGED_CELLS when flagged cells make up >= "
-          f"{cfg.qc_flagged_cell_share:.0%} of the unit's valid area.", "",
+          f"Rule: {neighbour_rule_text(cfg)}, at least {cfg.qc_neighbor_min_valid} valid neighbours. "
+          f"**{n_nb}** flagged cell-months (`qc_cell_neighbour_flags.csv`, map "
+          "`map_qc_neighbour_flag_frequency.png`). Unit values get FLAGGED_CELLS when flagged cells "
+          f"make up >= {cfg.qc_flagged_cell_share:.0%} of the unit's valid area.", "",
           "## 6. Boundary layer", ""]
     L += [f"- {k}: {v}" for k, v in bnd.items() if k not in ("prj",)]
     L += ["", "## 7. Flag counts in the output tables", ""]
@@ -2289,7 +2394,7 @@ def run(cfg: Config) -> Path:
             p_cov = period_values(mcov, cfg, reducer="min")
             p_flag = np.nan_to_num(period_values(flagged_month, cfg, reducer="mean")) > 0
         p_val = mask_unpublished(p_val, grid.n_published)
-        p_range = qc_unit_range(p_val, cfg)
+        p_range = qc_unit_range(p_val, cfg, years)
         sub = (units["weight_method"] == "subgrid_fallback").values
         b_mean, b_std = baseline_stats(p_val, years, cfg)
 

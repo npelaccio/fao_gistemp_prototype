@@ -132,10 +132,12 @@ def _syn_netcdf_grid(tmp):
 
 
 def test_streaming_qc_matches_whole_grid_qc():
-    """scan_grid / qc_range_target give the same flags as qc_neighbors / qc_range_cells."""
+    """With the v0.1 rules (fixed margin and threshold, adjacent neighbours), scan_grid /
+    qc_range_target give the same flags as the whole-grid qc_neighbors / qc_range_cells."""
     with tempfile.TemporaryDirectory() as tmp:
         grid = _syn_netcdf_grid(tmp)
-    cfg = g.Config(chunk_months=37)
+    cfg = g.Config(chunk_months=37, qc_range_margin_mode="fixed", qc_neighbor_threshold_mode="fixed",
+                   qc_neighbor_distance_km=0)
     rng = np.random.default_rng(3)
     target = np.sort(rng.choice(grid.data[0].size, 4000, replace=False))
     scan = g.scan_grid(grid, target, cfg)
@@ -524,28 +526,89 @@ def test_revision_check_in_workflow():
     assert "revised by more than the threshold: **1**" in rep
 
 
-def test_scaled_neighbour_threshold():
-    """scaled_std stops over-flagging a highly variable region but still catches a spike in
-    a stable region."""
-    rng = np.random.default_rng(11)
-    nt, nlat, nlon = 480, 30, 60
+def _qc_grid(seed=11, nt=480, nlat=30, nlon=60):
+    rng = np.random.default_rng(seed)
     d = (0.2 * rng.normal(size=(nt, nlat, nlon))).astype("float32")
     d[:, 20:, :] *= 15                                   # 'Arctic': sd 3 degC, independent cells
     d[100, 5, 5] += 3.0                                  # spike in the stable region
     lat = np.linspace(-90 + 3, 90 - 3, nlat)
     lon = np.linspace(-180 + 3, 180 - 3, nlon)
-    grid = g.Grid(d, lat, lon, np.repeat(np.arange(1980, 2020), 12), np.tile(np.arange(1, 13), 40), nt, {})
+    years = np.repeat(np.arange(1980, 1980 + nt // 12), 12)
+    return g.Grid(d, lat, lon, years, np.tile(np.arange(1, 13), nt // 12), nt, {}), rng
+
+
+def test_neighbour_threshold_modes():
+    """difference_std and anomaly_std stop over-flagging a highly variable region and still
+    catch a spike in a stable one; difference_std thresholds are k x std(cell - median)."""
+    grid, _ = _qc_grid()
+    nlat, nlon = 30, 60
     target = np.arange(nlat * nlon)
-    fixed = g.scan_grid(grid, target, g.Config(chunk_months=100))
-    scaled = g.scan_grid(grid, target, g.Config(chunk_months=100, qc_neighbor_threshold_mode="scaled_std"))
+    base = dict(chunk_months=100, qc_neighbor_distance_km=0)
+    fixed = g.scan_grid(grid, target, g.Config(qc_neighbor_threshold_mode="fixed", **base))
+    diff = g.scan_grid(grid, target, g.Config(**base))                       # default: difference_std, k 8
+    anom = g.scan_grid(grid, target, g.Config(qc_neighbor_threshold_mode="anomaly_std", qc_neighbor_k=3, **base))
     arctic = (target // nlon) >= 21
-    nf, ns = fixed["nb_flags"][:, arctic].mean(), scaled["nb_flags"][:, arctic].mean()
-    assert nf > 0.2 and ns < 0.05, (nf, ns)
+    nf = fixed["nb_flags"][:, arctic].mean()
+    assert nf > 0.2 and diff["nb_flags"][:, arctic].mean() < 0.01 and anom["nb_flags"][:, arctic].mean() < 0.05
     k = 5 * nlon + 5
-    assert fixed["nb_flags"][100, k] and scaled["nb_flags"][100, k]
-    th = g.neighbour_thresholds(grid, target, g.Config(qc_neighbor_threshold_mode="scaled_std"))
-    assert th.shape == (12, nlat * nlon) and 0.4 < np.median(th[:, k]) < 0.8      # 3 x ~0.2
-    assert "threshold_c" in scaled["nb_df"]
+    assert fixed["nb_flags"][100, k] and diff["nb_flags"][100, k] and anom["nb_flags"][100, k]
+    # thresholds: k x the leave-one-out std of (cell - neighbour median) per calendar month
+    X = grid.data.reshape(grid.n_time, -1)
+    nbi = g.neighbour_index(target, nlat, nlon)
+    med = np.median(X[:, nbi], axis=2)                   # no missing data in this grid
+    th = g.neighbour_thresholds(X, X - med, grid.months, g.Config())
+    t, c = 100, k                                        # May 1988 at the spike cell
+    others = (X - med)[np.flatnonzero((grid.months == grid.months[t]) & (np.arange(grid.n_time) != t)), c]
+    assert abs(th[t, c] - 8 * np.std(others, ddof=1)) < 1e-4
+    assert th[t, c] < 3.0                                 # the spike does not raise its own threshold
+    assert "threshold_c" in diff["nb_df"] and len(diff["nb_df"]) == int(diff["nb_flags"].sum())
+
+
+def test_neighbour_distance_steps():
+    """Neighbours ~250 km away: 4 rows on the 0.5-degree grid, more columns toward the poles;
+    0 km = the adjacent cells; indices wrap in longitude and stop at the poles."""
+    lat = np.array([0.25, 45.25, 60.25, 70.25, 89.75])
+    si, sj = g.neighbour_steps(lat, 0.5, 0.5, 250)
+    assert list(si) == [4] * 5 and list(sj[:4]) == [4, 6, 9, 13] and sj[4] == 360
+    si0, sj0 = g.neighbour_steps(lat, 0.5, 0.5, 0)
+    assert list(si0) == [1] * 5 and list(sj0) == [1] * 5
+    si2, sj2 = g.neighbour_steps(np.array([1.0]), 2.0, 2.0, 250)      # 2-degree grid: adjacent
+    assert si2[0] == 1 and sj2[0] == 1
+    cell = np.array([180 * 720 + 718])                    # 0.25N, 179.25E
+    idx = g.neighbour_index(cell, 360, 720, np.array([4]), np.array([4]))[0]
+    assert 184 * 720 + 2 in idx and 176 * 720 + 714 in idx            # wraps across 180
+    top = np.array([358 * 720 + 10])
+    assert (g.neighbour_index(top, 360, 720, np.array([4]), np.array([4]))[0] == -1).sum() == 3
+
+
+def test_range_margin_scaled_and_from_year():
+    """scaled_std margin: the same 0.8 degC record gap is flagged in a stable cell but not in
+    a variable one; qc_range_from_year restricts flags to recent years (cells and units)."""
+    rng = np.random.default_rng(2)
+    ny = 60
+    X = np.zeros((ny * 12, 2), dtype="float32")
+    X[:, 0] = 0.1 * rng.normal(size=ny * 12)              # stable cell
+    X[:, 1] = 2.0 * rng.normal(size=ny * 12)              # variable cell
+    for c in (0, 1):                                      # July: record 0.8 above all others
+        jul = X[6::12, c]
+        jul[40] = np.nanmax(np.delete(jul, 40)) + 0.8
+        X[6::12, c] = jul
+    years = np.repeat(np.arange(1900, 1900 + ny), 12)
+    grid = type("G", (), {"years": years, "lat": np.array([0.25, 0.25]), "lon": np.array([0.25, 0.75])})()
+    target = np.array([0, 1])
+    _, ff = g.qc_range_target(X, grid, target, g.Config(qc_range_margin_mode="fixed"))
+    df, fs = g.qc_range_target(X, grid, target, g.Config())
+    t = 40 * 12 + 6
+    assert ff[t, 0] and ff[t, 1]                          # fixed 0.5: both flagged
+    assert fs[t, 0] and not fs[t, 1]                      # 1.5 x std: only the stable cell
+    assert "margin_c" in df and (df.margin_c > 0).all()
+    _, fr = g.qc_range_target(X, grid, target, g.Config(qc_range_margin_mode="fixed", qc_range_from_year=1950))
+    assert not fr[t].any() and not fr[:50 * 12].any() and fr.sum() <= ff.sum()
+    p = X.reshape(ny, 12, 2).transpose(2, 0, 1)           # (unit, year, period) analogue
+    u = g.qc_unit_range(p, g.Config(), np.arange(1900, 1900 + ny))
+    assert u[0, 40, 6] and not u[1, 40, 6]
+    u2 = g.qc_unit_range(p, g.Config(qc_range_from_year=1950), np.arange(1900, 1900 + ny))
+    assert not u2[:, :50].any()
 
 
 # =============================================================================

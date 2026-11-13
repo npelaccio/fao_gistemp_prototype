@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 (November 2026)
+
+Quality-control rules re-tuned for the 0.5-degree GISS file. Values are unchanged; only QC
+flags differ.
+
+### Changed
+- **Range check**: the margin a record must beat the runner-up by now scales with each cell's
+  (or country's) own variability: `qc_range_margin_mode = scaled_std` (default),
+  `qc_range_margin_k = 1.5` x the standard deviation of that cell and calendar month. With the
+  old fixed 0.5 degC margin, 54% of all cell x calendar-month series were flagged by chance.
+  Prototype run: cell flags 785,877 -> 22,861; country records (`OUTSIDE_HIST_RANGE`) 1,070 -> 42.
+  `qc_range_margin_mode = fixed` restores the old rule.
+- **Neighbour check**: neighbours are now the cells about 250 km away
+  (`qc_neighbor_distance_km = 250`; 4 rows on the 0.5-degree grid, more columns toward the
+  poles), because the 0.5-degree file repeats box values over adjacent cells (65% of adjacent
+  comparisons were with an identical copy). The threshold is `qc_neighbor_k = 8` x the
+  leave-one-out standard deviation of the cell's difference from its neighbour median in that
+  calendar month (`qc_neighbor_threshold_mode = difference_std`, default). Prototype run:
+  34,488 flags (was 22,768), share north of 60N 27% (was 51%). `qc_neighbor_distance_km = 0` and
+  `qc_neighbor_threshold_mode = fixed` restore the old rule.
+- Country values with `FLAGGED_CELLS` (1961-2025): 8,416 -> 1,205.
+- The neighbour mode called `scaled_std` in 0.2.0 is renamed `anomaly_std` (experimental, not recommended).
+
+### Added
+- `qc_range_from_year`: flag only values from that year on (e.g. the year added since the last
+  delivery), against the whole record. 2025 alone: 696 cell flags.
+- `margin_c` column in `qc_cell_range_flags.csv`; neighbour step sizes in `qc_summary.json`.
+- Peak memory of a 0.5-degree run is now about 5 GB (was 3.4 GB).
+
 ## 0.2.0 (November 2026)
 
 One workflow that reproduces the current GISS-to-FAO method exactly (configuration A) and runs
@@ -28,7 +57,8 @@ the improved method (configuration C), plus a reconciliation of every change in 
   zipped as `data.zip`; crosswalk columns in the units table.
 - **QC**: revision check against a previous delivery (`revision_previous`,
   `qc_revision_threshold_c`, also `revision_check.py`); optional neighbour threshold scaled by
-  each cell's own variability (`qc_neighbor_threshold_mode = scaled_std`, `qc_neighbor_k`).
+  each cell's own variability (`qc_neighbor_threshold_mode = scaled_std`, renamed `anomaly_std`
+  in 0.3.0).
 - **Scanline rasteriser** (`weights_algorithm = scanline`, default): same sample points and
   result as the v0.1 point-in-polygon method, 10-30x faster, practical on 0.5- and
   0.1-degree grids.

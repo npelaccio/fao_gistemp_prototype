@@ -134,7 +134,7 @@ The main output: one row per country x year x period that has a value (rows with
 | `value` | Temperature anomaly relative to 1951-1980, degC, 3 decimals. |
 | `coverage` | Share (0-1) of the country's weight that had data. For seasons and years: mean over their months, a missing month counting 0. |
 | `coverage_tier` | full (coverage >= 0.8), moderate (0.5-0.8), limited (< 0.5). |
-| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period by more than 0.5 degC. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks. SUBGRID_UNIT: country too small to contain a sample point. |
+| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period, beating every other year by more than 1.5 x the standard deviation of that country and period. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks. SUBGRID_UNIT: country too small to contain a sample point. |
 
 ### `giss_csv/<code>.csv, data.zip`
 
@@ -190,7 +190,8 @@ Each cell-month flagged by the range check.
 | `year, month, lat, lon, value` | The flagged value and its cell centre. |
 | `direction` | above_max (record high) or below_min (record low). |
 | `other_values_bound` | The highest (or lowest) value of all OTHER years for that cell and calendar month. |
-| `exceedance_c` | How far the flagged value is beyond that bound, degC (flagged when above 0.5). |
+| `margin_c` | The margin the record had to beat: 1.5 x the standard deviation of that cell and calendar month (or the fixed 0.5 degC with qc_range_margin_mode = fixed). |
+| `exceedance_c` | How far the flagged value is beyond that bound, degC (always larger than margin_c). |
 
 ### `qc_cell_neighbour_flags.csv`
 
@@ -198,9 +199,9 @@ Each cell-month flagged by the neighbour check.
 
 | Column | Meaning |
 |---|---|
-| `value, neighbour_median, difference_c` | The cell's value, the median of its valid neighbours, and their difference. |
-| `n_valid_neighbours` | How many of its 8 neighbours had data (at least 3 needed). |
-| `threshold_c` | Threshold used (2.0, or the cell's own with scaled_std). |
+| `value, neighbour_median, difference_c` | The cell's value, the median of its 8 neighbours about 250 km away (those with data), and the difference. |
+| `n_valid_neighbours` | How many of the 8 neighbours had data (at least 3 needed). |
+| `threshold_c` | The threshold this value had to exceed: 8 x the standard deviation of the cell's difference from its neighbour median in the same calendar month of all other years; 2.0 where the cell has fewer than 30 other years. |
 
 ### `baseline_statistics_admin0.csv`
 
