@@ -138,7 +138,7 @@ html { scroll-behavior: smooth; }
 </nav>
 
 <main>
-<p class="eyebrow">FAOSTAT Temperature change on land · v0.3.0</p>
+<p class="eyebrow">FAOSTAT Temperature change on land · v0.4.0</p>
 <h1 id="overview">GISTEMP to GAUL, explained</h1>
 <p class="lede">What was built, why each piece exists, and how to read every number it produces. Written for the people who will run, review and extend the work.</p>
 
@@ -224,7 +224,7 @@ html { scroll-behavior: smooth; }
 <p>That pattern fits how GISTEMP works: the analysis is computed on 8,000 equal-area boxes, which get wider in longitude toward the poles, and the box values appear to be copied onto the 0.5° grid. It is worth confirming with whoever runs <code>mkTsMap</code>. Two consequences:</p>
 <ul>
   <li>The 0.5° file does not hold more climate detail than the boxes. Its advantage over the public 2° file is that its smaller cells follow country borders more closely, and it is the same data version GISS delivers.</li>
-  <li>Comparing a cell with its adjacent cells mostly compares it with copies of itself, so the neighbour check now looks about 250 km away (see <a href="#neighbour">Neighbour check</a>).</li>
+  <li>Comparing a cell with its adjacent cells mostly compares it with copies of itself. The optional neighbour check therefore looks about 250 km away (see <a href="#neighbour">Neighbour check</a>).</li>
 </ul>
 </div>
 
@@ -329,8 +329,8 @@ html { scroll-behavior: smooth; }
 <tr><td>Structure</td><td>Is the file what we expect?</td><td>grid size and spacing, months in order, record markers, no value beyond ±20 °C</td><td>qc_report §2</td></tr>
 <tr><td>Missing data</td><td>Did the latest update arrive complete?</td><td>latest month's share of country cells with data is not more than 5 points below the previous 12 months</td><td>qc_missing_by_month.csv</td></tr>
 <tr><td><a href="#range">Range</a></td><td>Is this the most extreme value ever, by a clear margin?</td><td>beats every other year (same cell, same calendar month) by more than 1.5 × that cell's standard deviation</td><td>qc_cell_range_flags.csv</td></tr>
-<tr><td><a href="#neighbour">Neighbour</a></td><td>Does this cell disagree with the cells around it more than it usually does?</td><td>differs from the median of 8 cells about 250 km away by more than 8 × its usual difference for that calendar month</td><td>qc_cell_neighbour_flags.csv</td></tr>
-<tr><td>Propagation</td><td>Does a country value lean on flagged cells?</td><td><code>FLAGGED_CELLS</code> when flagged cells carry 10% or more of its weight; <code>LOW_COVERAGE</code> below 0.8</td><td>qc_flags column</td></tr>
+<tr><td><a href="#neighbour">Neighbour</a> <span class="pill warm">off by default</span></td><td>Does this cell disagree with the cells around it more than it usually does?</td><td>optional (<code>qc_neighbor_check = true</code>): differs from the median of 8 cells about 250 km away by more than 8 × its usual difference for that calendar month</td><td>qc_cell_neighbour_flags.csv</td></tr>
+<tr><td>Propagation</td><td>Does a country value lean on flagged cells?</td><td><code>FLAGGED_CELLS</code> when cells flagged by the range check (or the neighbour check, when on) carry 10% or more of its weight; <code>LOW_COVERAGE</code> below 0.8</td><td>qc_flags column</td></tr>
 <tr><td>Country range</td><td>Is this a country record?</td><td>same rule as the cell range check, on country series</td><td><code>OUTSIDE_HIST_RANGE</code></td></tr>
 <tr><td>Boundaries</td><td>Is the boundary file sound?</td><td>empty or invalid shapes, duplicate codes, overlapping polygons, countries smaller than a sample spacing</td><td>qc_report §6</td></tr>
 <tr><td><a href="#revisions">Revisions</a></td><td>What changed since the last delivery?</td><td>any value moved more than 0.1 °C, appeared or disappeared</td><td>qc_revisions.csv</td></tr>
@@ -348,17 +348,21 @@ html { scroll-behavior: smooth; }
   <p>Prototype run: cell flags <b>785,877 → 22,861</b> (2025 alone: 13,324 → 696); country records <b>1,070 → 42</b>. The table <code>qc_cell_range_flags.csv</code> now shows the margin each record had to beat (<code>margin_c</code>). <code>qc_range_margin_mode = fixed</code> restores the old rule.</p>
 </div>
 
-<h3 id="neighbour">The neighbour check</h3>
+<h3 id="neighbour">The neighbour check (optional)</h3>
+<div class="note">
+  <h4>Off by default since v0.4.0</h4>
+  <p>The neighbour check is not run unless <code>qc_neighbor_check = true</code>. Its threshold (k = 8) is a judgement call that has not yet been reviewed against a sample of flags, and on this file the check needed re-engineering (below). With it off, a 0.5° run takes about 75 seconds and 3.2 GB instead of about 3 minutes and 5 GB, and <code>FLAGGED_CELLS</code> marks 767 country values since 1961 (1,205 with the check on). The rest of this section describes what the check does when you switch it on.</p>
+</div>
 <div class="prose">
 <p>Each cell is compared with the median of 8 surrounding cells. Temperature anomalies are smooth over hundreds of kilometres, so a cell far from all its neighbours suggests a bad station or a processing error.</p>
 <p><b>What was wrong in v0.2:</b> the 8 neighbours were the adjacent cells and the threshold a fixed 2 °C. Because the 0.5° file repeats box values (<a href="#binary">above</a>), 65% of those comparisons were with an identical copy of the cell, and flags only appeared where blocks meet. More than half of all flags (51%) were north of 60°N, where winter anomalies swing widely.</p>
 <p>Two obvious repairs both fail. Comparing with genuinely separate cells while keeping 2 °C flags 625,000 cell-months since 1951, because real neighbours 250 km apart often differ by more than 2 °C in a month. Scaling the threshold by the cell's own year-to-year variability (the v0.2 <code>scaled_std</code>) gives thresholds of 4.5 to 8 °C, which flag almost nothing anywhere.</p>
 </div>
 <div class="note">
-  <h4>What v0.3.0 does</h4>
+  <h4>What the check does when switched on</h4>
   <p><b>Neighbours about 250 km away</b> (<code>qc_neighbor_distance_km = 250</code>), roughly one GISTEMP box and the smoothing radius: 4 rows north and south on the 0.5° grid, and more columns toward the poles (4 at the equator, 9 at 60°N, 13 at 70°N). At this distance only 19% of comparisons are copies.</p>
   <p><b>A threshold based on how much this cell usually disagrees with those neighbours:</b> 8 × the standard deviation of (cell − neighbour median) for that calendar month (<code>qc_neighbor_threshold_mode = difference_std</code>, <code>qc_neighbor_k = 8</code>). The spread is computed from the <i>other</i> years only, so a large error cannot raise its own threshold. Where a cell has fewer than 30 other years, the fixed 2 °C is used.</p>
-  <p>Prototype run: <b>34,488</b> flags over the whole record (was 22,768), <b>27%</b> north of 60°N (was 51%), 516 in 2025. Country values marked <code>FLAGGED_CELLS</code> since 1961: <b>8,416 → 1,205</b>. The factor 8 was chosen to keep the volume of flags similar to before; at k = 6 there would be 86,580, at k = 10, 22,145. <code>qc_neighbor_distance_km = 0</code> with <code>qc_neighbor_threshold_mode = fixed</code> restores the old rule.</p>
+  <p>Prototype run with the check on: <b>34,488</b> flags over the whole record (was 22,768), <b>27%</b> north of 60°N (was 51%), 516 in 2025. Country values marked <code>FLAGGED_CELLS</code> since 1961: <b>8,416 → 1,205</b>. The factor 8 was chosen to keep the volume of flags similar to before; at k = 6 there would be 86,580, at k = 10, 22,145. <code>qc_neighbor_distance_km = 0</code> with <code>qc_neighbor_threshold_mode = fixed</code> restores the old rule.</p>
 </div>
 
 <h3 id="revisions">The revision check</h3>
@@ -502,7 +506,7 @@ html { scroll-behavior: smooth; }
 <tr><th scope="row"><code>value</code></th><td>Temperature anomaly relative to 1951-1980, degC, 3 decimals.</td></tr>
 <tr><th scope="row"><code>coverage</code></th><td>Share (0-1) of the country&#x27;s weight that had data. For seasons and years: mean over their months, a missing month counting 0.</td></tr>
 <tr><th scope="row"><code>coverage_tier</code></th><td>full (coverage &gt;= 0.8), moderate (0.5-0.8), limited (&lt; 0.5).</td></tr>
-<tr><th scope="row"><code>qc_flags</code></th><td>LOW_COVERAGE: coverage &lt; 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period, beating every other year by more than 1.5 x the standard deviation of that country and period. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks. SUBGRID_UNIT: country too small to contain a sample point.</td></tr>
+<tr><th scope="row"><code>qc_flags</code></th><td>LOW_COVERAGE: coverage &lt; 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period, beating every other year by more than 1.5 x the standard deviation of that country and period. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point.</td></tr>
 </tbody></table></div>
 </div>
 <div class="gfile"><h4><code>giss_csv/&lt;code&gt;.csv, data.zip</code></h4><p>The GISS delivery format: YEAR, JAN..DEC, D-J-F, M-A-M, J-J-A, S-O-N, metANN; 9999.0 = missing; one file per country, named by FAOSTAT code (prototype) or GAUL 2015 code (GISS setup); countries without a FAOSTAT code are named gaul0_code_&lt;GAUL 2024 code&gt;.csv.</p>
@@ -546,7 +550,7 @@ html { scroll-behavior: smooth; }
 <tr><th scope="row"><code>exceedance_c</code></th><td>How far the flagged value is beyond that bound, degC (always larger than margin_c).</td></tr>
 </tbody></table></div>
 </div>
-<div class="gfile"><h4><code>qc_cell_neighbour_flags.csv</code></h4><p>Each cell-month flagged by the neighbour check.</p>
+<div class="gfile"><h4><code>qc_cell_neighbour_flags.csv</code></h4><p>Each cell-month flagged by the neighbour check. The check is optional and off by default (qc_neighbor_check = false), so this file has only a header unless it is switched on.</p>
 <div class="tablewrap"><table class="gloss"><tbody>
 <tr><th scope="row"><code>value, neighbour_median, difference_c</code></th><td>The cell&#x27;s value, the median of its 8 neighbours about 250 km away (those with data), and the difference.</td></tr>
 <tr><th scope="row"><code>n_valid_neighbours</code></th><td>How many of the 8 neighbours had data (at least 3 needed).</td></tr>
@@ -572,7 +576,8 @@ html { scroll-behavior: smooth; }
 <h3>For GISS</h3>
 <ul>
   <li>Confirm that the 0.5° file copies box values (the blockiness); if the box layout is known, the neighbour check could use it directly.</li>
-  <li>Review the new QC thresholds (range: 1.5 × std; neighbours: 250 km, 8 × usual difference) after looking at a sample of the flags.</li>
+  <li>Review the range-check threshold (1.5 × std) after looking at a sample of the flags.</li>
+  <li>Decide whether to switch the neighbour check on (<code>qc_neighbor_check</code>), after reviewing a sample of its flags at k = 8.</li>
   <li>Decide whether operational QC reports should show only the newly delivered year (<code>qc_range_from_year</code>).</li>
 </ul>
 </div>

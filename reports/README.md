@@ -134,7 +134,7 @@ The main output: one row per country x year x period that has a value (rows with
 | `value` | Temperature anomaly relative to 1951-1980, degC, 3 decimals. |
 | `coverage` | Share (0-1) of the country's weight that had data. For seasons and years: mean over their months, a missing month counting 0. |
 | `coverage_tier` | full (coverage >= 0.8), moderate (0.5-0.8), limited (< 0.5). |
-| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period, beating every other year by more than 1.5 x the standard deviation of that country and period. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks. SUBGRID_UNIT: country too small to contain a sample point. |
+| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period, beating every other year by more than 1.5 x the standard deviation of that country and period. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point. |
 
 ### `giss_csv/<code>.csv, data.zip`
 
@@ -195,7 +195,7 @@ Each cell-month flagged by the range check.
 
 ### `qc_cell_neighbour_flags.csv`
 
-Each cell-month flagged by the neighbour check.
+Each cell-month flagged by the neighbour check. The check is optional and off by default (qc_neighbor_check = false), so this file has only a header unless it is switched on.
 
 | Column | Meaning |
 |---|---|

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (November 2026)
+
+### Changed
+- **The neighbour check is optional and off by default** (`qc_neighbor_check = false`). When
+  off, it is not computed at all: no neighbour flags, no `map_qc_neighbour_flag_frequency.png`
+  (a stale one from an earlier run in the same folder is removed), and `FLAGGED_CELLS` comes
+  from the range and implausible-magnitude checks only. Set `qc_neighbor_check = true` to run
+  it with the v0.3.0 rules (neighbours ~250 km away, threshold 8 x the cell's usual difference).
+- Prototype run with the defaults: about 75 s and 3.2 GB (was about 3 min and 5 GB); country
+  values with `FLAGGED_CELLS` since 1961: 767 (1,205 with the neighbour check on).
+- `qc_summary.json` records `neighbour_check: true/false`; the QC report says when the check
+  was not run.
+
 ## 0.3.0 (November 2026)
 
 Quality-control rules re-tuned for the 0.5-degree GISS file. Values are unchanged; only QC

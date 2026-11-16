@@ -1,4 +1,4 @@
-# GISTEMP to GAUL pipeline (v0.3.0)
+# GISTEMP to GAUL pipeline (v0.4.0)
 
 Python workflow that turns NASA GISS Surface Temperature Analysis (GISTEMP v4) gridded monthly
 anomalies into country values for the FAOSTAT *Temperature change on land* domain, with
@@ -26,12 +26,16 @@ python gistemp_to_gaul.py --config configs/giss_setup.json
 # any setting can be overridden on the command line
 python gistemp_to_gaul.py --config configs/prototype.json --set revision_previous='"path/to/last_year.zip"'
 
+# the optional neighbour check is off by default; switch it on for a run
+python gistemp_to_gaul.py --config configs/prototype.json --set qc_neighbor_check=true
+
 # tests
 python tests/test_synthetic.py           # 20 end-to-end checks on synthetic data (about 1 min)
-python tests/test_pipeline.py            # 26 tests of the v0.2-v0.3 features (about 2 min)
+python tests/test_pipeline.py            # 27 tests of the v0.2-v0.4 features (about 2 min)
 ```
 
-A full run on the GISS 0.5-degree binary takes about 3 minutes and needs about 5 GB of memory.
+A full run on the GISS 0.5-degree binary takes about 75 seconds and needs about 3.2 GB of memory
+(about 3 minutes and 5 GB with the optional neighbour check switched on).
 Outputs go to `outputs/<run_label>/`.
 
 ## Files
@@ -137,11 +141,12 @@ Every setting can be given in a JSON file (`--config`) or on the command line
 | `output_start_year` | 1951 | first year in the long table (GISS-format files always start with the first year of data) |
 | `baseline_start`, `baseline_end`, `baseline_min_years`, `rebaseline`, `std_ddof` | 1951, 1980, 20, false, 1 | baseline statistics |
 | **Quality control** | | |
-| `qc_cell_scope` **new** | `auto` | cells tested by the range and neighbour checks: `target` (cells in a unit), `all`, `auto` |
+| `qc_cell_scope` **new** | `auto` | cells tested by the range check (and the neighbour check when on): `target` (cells in a unit), `all`, `auto` |
 | `qc_range_margin_mode` **new** | `scaled_std` | range-check margin: `scaled_std` (k x the std of that cell and calendar month) or `fixed` |
 | `qc_range_margin_k` **new** | 1.5 | k for `scaled_std` |
 | `qc_range_margin_c`, `qc_range_min_years` | 0.5, 30 | fixed margin (degC); minimum years of record for the range check |
 | `qc_range_from_year` **new** | none | flag only values from this year on (e.g. the newly delivered year); the whole record is still the reference |
+| `qc_neighbor_check` **new** | false | run the optional neighbour check; the four rows below apply only when it is true |
 | `qc_neighbor_distance_km` **new** | 250 | neighbours this far away (4 rows on the 0.5-degree grid, more columns toward the poles); 0 = adjacent cells |
 | `qc_neighbor_threshold_mode` **new** | `difference_std` | `difference_std` (k x the leave-one-out std of the cell's difference from its neighbour median, per calendar month), `fixed`, or `anomaly_std` (experimental) |
 | `qc_neighbor_k` **new** | 8.0 | k for the scaled modes |
@@ -168,7 +173,7 @@ Every setting can be given in a JSON file (`--config`) or on the command line
 | `baseline_statistics_admin0.csv` | 1951-1980 mean and standard deviation per country and period |
 | `qc_report.md`, `qc_summary.json` | quality control summary (human / machine readable) |
 | `qc_*.csv` | QC details: missing data by month, per country, cell flags, boundary overlaps, revisions |
-| `map_*.png` | boundaries, latest metANN, where the neighbour check fires |
+| `map_*.png` | boundaries, latest metANN; where the neighbour check fires (only when it is on) |
 | `provenance.json`, `run.log` | exactly what was run: file checksums, all settings, versions, timings |
 
 Columns of the long table: country code and name (and ISO3 / continent for GAUL 2024),
@@ -177,7 +182,8 @@ Meteorological year, Calendar year), `period_type`, `element`, `unit` (degC), `v
 vs 1951-1980), `coverage` (0-1, share of the country's weight with data; for seasons and years
 the mean over their months, a missing month counting 0), `coverage_tier`, `qc_flags`
 (`LOW_COVERAGE` coverage below 0.8; `OUTSIDE_HIST_RANGE` record value for the country;
-`FLAGGED_CELLS` >= 10% of the weight comes from cells flagged by the cell checks;
+`FLAGGED_CELLS` >= 10% of the weight comes from cells flagged by the cell checks (range, implausible
+magnitude, and the neighbour check when it is on);
 `SUBGRID_UNIT` country smaller than the sampling resolution).
 
 ## Quality control
@@ -187,8 +193,8 @@ the mean over their months, a missing month counting 0), `coverage_tier`, `qc_fl
 | Structure | grid size and spacing, time axis, record markers, values above 20 degC in magnitude | |
 | Missing data | share of country cells with data in each month; warns if the latest month is clearly less complete than the previous 12 (a broken update) | 0.05 drop |
 | Range | for each cell and calendar month, flags a value that beats every other year's value by more than the margin (new record high or low) | margin 1.5 x the std of that cell and calendar month, >= 30 years |
-| Neighbours | flags a cell that differs from the median of its 8 neighbours about 250 km away by much more than it usually does | 8 x the leave-one-out std of its usual difference, per calendar month; >= 3 neighbours |
-| Propagation | a country value gets `FLAGGED_CELLS` when flagged cells carry >= 10% of its weight | |
+| Neighbours (optional, **off by default**) | flags a cell that differs from the median of its 8 neighbours about 250 km away by much more than it usually does; switch on with `qc_neighbor_check = true` | 8 x the leave-one-out std of its usual difference, per calendar month; >= 3 neighbours |
+| Propagation | a country value gets `FLAGGED_CELLS` when flagged cells (range, implausible, and neighbour when on) carry >= 10% of its weight | |
 | Boundaries | empty or invalid geometries, duplicate codes, overlapping polygons, units smaller than a sample spacing; mask statistics for `giss_mask` | |
 | Revisions | compares this run's GISS-format files with a previous delivery; lists every value that moved more than 0.1 degC or appeared / disappeared | off until `revision_previous` is set |
 
@@ -200,13 +206,17 @@ Flags mark values for review; no check ever changes or removes a value.
 * The FAOSTAT codes for GAUL 2024 units come from FAO's GAUL 2015 table through a crosswalk; a
   few cases need FAO's decision (Palestine, Azores and Madeira, US Minor Outlying Islands, the
   former Netherlands Antilles, Akrotiri, Dekelia, Aland).
+* The neighbour check is off by default. On this 0.5-degree file it needed re-engineering
+  (see below) and its threshold (k = 8) is a judgement call that has not yet been reviewed
+  against a sample of flags; switch it on with `qc_neighbor_check = true` to use it.
 * The 0.5-degree binary is blocky: 88% of cells have exactly the value of their eastern neighbour
   (runs of about 5 cells at the equator, 18 at 70N), consistent with values computed on larger
   boxes and copied onto the 0.5-degree grid. It carries no more climate detail than those boxes;
-  its smaller cells follow country borders more closely. This is why the neighbour check uses
-  cells about 250 km away.
-* QC thresholds were tuned on the February 2026 binary (prototype run: 22,861 range flags,
-  34,488 neighbour flags, 1,205 country values with `FLAGGED_CELLS` since 1961). They are
+  its smaller cells follow country borders more closely. It is also why the optional neighbour
+  check compares cells about 250 km apart rather than adjacent ones.
+* QC thresholds were tuned on the February 2026 binary. Prototype run with the defaults: 22,861
+  range flags and 767 country values with `FLAGGED_CELLS` since 1961. With the neighbour check
+  on: 34,488 more cell flags and 1,205 country values with `FLAGGED_CELLS`. The thresholds are
   settings, to be revisited with FAO; flags never change values.
 * Station counts per country, uncertainty estimates and admin-1 outputs are not included.
 

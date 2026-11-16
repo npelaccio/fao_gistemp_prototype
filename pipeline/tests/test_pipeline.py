@@ -136,8 +136,8 @@ def test_streaming_qc_matches_whole_grid_qc():
     qc_range_target give the same flags as the whole-grid qc_neighbors / qc_range_cells."""
     with tempfile.TemporaryDirectory() as tmp:
         grid = _syn_netcdf_grid(tmp)
-    cfg = g.Config(chunk_months=37, qc_range_margin_mode="fixed", qc_neighbor_threshold_mode="fixed",
-                   qc_neighbor_distance_km=0)
+    cfg = g.Config(chunk_months=37, qc_range_margin_mode="fixed", qc_neighbor_check=True,
+                   qc_neighbor_threshold_mode="fixed", qc_neighbor_distance_km=0)
     rng = np.random.default_rng(3)
     target = np.sort(rng.choice(grid.data[0].size, 4000, replace=False))
     scan = g.scan_grid(grid, target, cfg)
@@ -524,6 +524,7 @@ def test_revision_check_in_workflow():
     assert len(v) == 1 and v.file.iloc[0] == 1 and v.year.iloc[0] == 2000 and v.column.iloc[0] == "JUL"
     assert abs(v.difference.iloc[0] + 0.5) < 1e-6
     assert "revised by more than the threshold: **1**" in rep
+    assert "Not run (`qc_neighbor_check` is false" in rep       # neighbour check off by default
 
 
 def _qc_grid(seed=11, nt=480, nlat=30, nlon=60):
@@ -543,7 +544,7 @@ def test_neighbour_threshold_modes():
     grid, _ = _qc_grid()
     nlat, nlon = 30, 60
     target = np.arange(nlat * nlon)
-    base = dict(chunk_months=100, qc_neighbor_distance_km=0)
+    base = dict(chunk_months=100, qc_neighbor_distance_km=0, qc_neighbor_check=True)
     fixed = g.scan_grid(grid, target, g.Config(qc_neighbor_threshold_mode="fixed", **base))
     diff = g.scan_grid(grid, target, g.Config(**base))                       # default: difference_std, k 8
     anom = g.scan_grid(grid, target, g.Config(qc_neighbor_threshold_mode="anomaly_std", qc_neighbor_k=3, **base))
@@ -562,6 +563,20 @@ def test_neighbour_threshold_modes():
     assert abs(th[t, c] - 8 * np.std(others, ddof=1)) < 1e-4
     assert th[t, c] < 3.0                                 # the spike does not raise its own threshold
     assert "threshold_c" in diff["nb_df"] and len(diff["nb_df"]) == int(diff["nb_flags"].sum())
+
+
+def test_neighbour_check_off_by_default():
+    """The neighbour check is optional and off by default: no flags, no table rows, and the
+    same values and range flags as with the check on."""
+    assert g.Config().qc_neighbor_check is False
+    grid, _ = _qc_grid()
+    target = np.arange(30 * 60)
+    off = g.scan_grid(grid, target, g.Config(chunk_months=100))
+    on = g.scan_grid(grid, target, g.Config(chunk_months=100, qc_neighbor_check=True))
+    assert not off["nb_flags"].any() and len(off["nb_df"]) == 0 and on["nb_flags"].any()
+    assert np.array_equal(off["X"], on["X"], equal_nan=True)
+    assert off["structure"]["neighbour_check"] is False
+    assert "neighbour_step_cells_north_south" not in off["structure"]
 
 
 def test_neighbour_distance_steps():

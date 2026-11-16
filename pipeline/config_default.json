@@ -52,6 +52,7 @@
   "qc_range_margin_c": 0.5,
   "qc_range_min_years": 30,
   "qc_range_from_year": null,
+  "qc_neighbor_check": false,
   "qc_neighbor_distance_km": 250.0,
   "qc_neighbor_threshold_mode": "difference_std",
   "qc_neighbor_k": 8.0,

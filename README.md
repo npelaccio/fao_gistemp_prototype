@@ -1,4 +1,4 @@
-# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.3.0)
+# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.4.0)
 
 Work by NASA GISS / Columbia (CCSR) for GISTEMP and FAO on the FAOSTAT *Temperature change on
 land* domain: an updated, documented, reproducible workflow that turns GISTEMP gridded
@@ -19,7 +19,7 @@ fao_gistemp_prototype/
 │   ├── reproduce_giss_fao.py
 │   ├── configs/prototype.json, configs/giss_setup.json
 │   ├── crosswalk/             FAOSTAT code tables (copied here by crosswalk.py)
-│   └── tests/                 test_synthetic.py, test_pipeline.py (QC re-tuned in v0.3.0)
+│   └── tests/                 test_synthetic.py, test_pipeline.py
 ├── crosswalk.py               builds the GAUL 2015 -> GAUL 2024 -> FAOSTAT crosswalk
 ├── reconcile.py               runs configurations A, B, C, ... and compares them
 ├── revision_check.py          compares two deliveries (e.g. GISS 2025 vs 2024)

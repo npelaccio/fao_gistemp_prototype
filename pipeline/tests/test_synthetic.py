@@ -151,7 +151,8 @@ def main():
         cfg = g.load_config(None, dict(
             boundaries=str(base.with_suffix(".shp")), gistemp_file=str(tmp / "syn_gistemp.nc"),
             data_dir=str(tmp / "data"), out_dir=str(tmp / "out"), levels=["admin0", "admin1"],
-            run_label="test", qc_flagged_cell_share=0.02))
+            run_label="test", qc_flagged_cell_share=0.02,
+            qc_neighbor_check=True))   # optional since v0.3.0; tested here
         rd = g.run(cfg)
         checks = []
 
