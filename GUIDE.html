@@ -139,7 +139,7 @@ html { scroll-behavior: smooth; }
 </nav>
 
 <main>
-<p class="eyebrow">FAOSTAT Temperature change on land · v0.5.0</p>
+<p class="eyebrow">FAOSTAT Temperature change on land · v0.6.0</p>
 <h1 id="overview">GISTEMP to GAUL, explained</h1>
 <p class="lede">What was built, why each piece exists, and how to read every number it produces. Written for the people who will run, review and extend the work.</p>
 
@@ -347,7 +347,7 @@ html { scroll-behavior: smooth; }
 <tbody>
 <tr><td>Structure</td><td>Is the file what we expect?</td><td>grid size and spacing, months in order, record markers, no value beyond ±20 °C</td><td>qc_report §2</td></tr>
 <tr><td>Missing data</td><td>Did the latest update arrive complete?</td><td>latest month's share of country cells with data is not more than 5 points below the previous 12 months</td><td>qc_missing_by_month.csv</td></tr>
-<tr><td><a href="#range">Range</a></td><td>Is this value unusual for its place, month and time?</td><td>after removing the warming signal, departs from what was expected by more than 4 standard deviations of the cell's other departures</td><td>qc_cell_range_flags.csv</td></tr>
+<tr><td><a href="#range">Range</a></td><td>Does this value disagree with the land around it more than usual?</td><td>compared with the mean of the surrounding ~1,500 km in the same month and year (allowing an offset, a scaling and a slow drift), departs by more than 5 standard deviations of its usual disagreement</td><td>qc_cell_range_flags.csv</td></tr>
 <tr><td><a href="#neighbour">Neighbour</a> <span class="pill warm">off by default</span></td><td>Does this cell disagree with the cells around it more than it usually does?</td><td>optional (<code>qc_neighbor_check = true</code>): differs from the median of 8 cells about 250 km away by more than 8 × its usual difference for that calendar month</td><td>qc_cell_neighbour_flags.csv</td></tr>
 <tr><td>Propagation</td><td>Does a country value lean on flagged cells?</td><td><code>FLAGGED_CELLS</code> when cells flagged by the range check (or the neighbour check, when on) carry 10% or more of its weight; <code>LOW_COVERAGE</code> below 0.8</td><td>qc_flags column</td></tr>
 <tr><td>Country range</td><td>Is this a country record?</td><td>same rule as the cell range check, on country series</td><td><code>OUTSIDE_HIST_RANGE</code></td></tr>
@@ -357,31 +357,65 @@ html { scroll-behavior: smooth; }
 
 <h3 id="range">The range check</h3>
 <div class="prose">
-<p>The range check looks for values that are wildly out of character for their place and season, the typical signature of a bad station, a transcription error or a processing fault.</p>
-<p><b>The problem with a plain record check:</b> in a warming world, the most extreme values are the recent warm ones and the early cold ones. Earlier versions flagged a value when it beat every other year by a margin, and so mostly flagged warming. In v0.4, record highs in 2001–2025 outnumbered those before 1950 by 8 to 1, and the check caught only 47% of 3,000 test errors planted in the data (44% of the cold ones).</p>
-<p><b>What v0.5 does: remove the warming first.</b> For each cell and calendar month (say the Paris-area cell, every August):</p>
+<p>The range check looks for values that are out of character, the typical signature of a bad station, a transcription error or a processing fault. The hard part is telling an error apart from real climate: warming, a cold winter over a whole continent, an El Niño year. The method went through three versions, each fixing a problem found in the one before.</p>
+<ul>
+  <li><b>v0.3–v0.4, record rule:</b> flag a value that beats every other year by a margin. In a warming world that mostly flags warming: record highs after 2000 outnumbered those before 1950 by 8 to 1.</li>
+  <li><b>v0.5, 31-year running mean:</b> subtract the mean of the surrounding ±15 years, then flag outliers. Flags spread out over the record, but at the end of the record the window is one-sided. For 2025 the "expected" value is the mean of 2010–2024, which lags behind the warming, so 2021–2025 had <b>3.5 times</b> the flag rate of 1951–2000, almost all warm (92 against 26 cold per 100,000 cell-months). Station coverage was unchanged (832,000 against 846,000 cell-months a year), so this was the method, not station loss.</li>
+  <li><b>v0.6, regional comparison (current):</b> no time window at all. Each value is compared with its surroundings <i>in the same month and year</i>.</li>
+</ul>
+</div>
+
+<h3>How the regional comparison works</h3>
+<figure>
+  <div class="panel"><svg id="fig-region" viewBox="0 0 640 300" role="img" aria-label="A block of 3 by 3 five-degree boxes around a cell; the other land cells in the block form its regional reference"></svg></div>
+  <figcaption>The region of one cell (dark square): the 3 × 3 block of 5° boxes around its own box, about 1,500 km across. Every other cell with data in the block (dots) is averaged; the cell itself is left out.</figcaption>
+</figure>
+<div class="prose">
+<p>For each cell and each calendar month (say, every October in one cell in western Siberia):</p>
 <ol>
-  <li><b>Expected value</b> for a year: the mean of the same month over the surrounding 31 years (fewer at the start and end of the record), <i>leaving out the year itself</i>. This follows the actual warming curve, flat until about 1970 and then rising, which a straight line would not.</li>
-  <li><b>Departure</b> = value − expected. Warming is now gone; what is left is ordinary year-to-year variability, plus any errors.</li>
-  <li><b>Flag</b> the value if its departure is more than <b>4 standard deviations</b> away from the cell's other departures (again leaving the value itself out, so an error cannot hide by inflating the spread it is measured against).</li>
+  <li><b>Regional mean, R.</b> For each year, the average anomaly of all the other cells with data in its region that month. This series carries everything the region shares: the warming, a cold October across Siberia, the large-scale patterns of an El Niño year.</li>
+  <li><b>Fit the cell to its region, once, over the whole record:</b> expected = a + b × R + c × year.
+    <ul>
+      <li><b>a</b>, an offset: the cell may run a little warmer or colder than its region on average.</li>
+      <li><b>b</b>, a scaling: a coastal cell may swing less than its region and a continental one more (b below or above 1).</li>
+      <li><b>c</b>, a slow drift: a cell may warm a little faster or slower than its surroundings over 146 years (a city, a mountain, a change in the stations behind it). Without this term, those cells piled up flags at the end of the record.</li>
+    </ul>
+    Every year gets the same weight in this fit, so there is no edge: 1880 and 2025 are treated like 1950. One wrong value among ~146 years barely moves the fitted line.</li>
+  <li><b>Departure</b> = value − expected. Warming and region-wide swings cancel, because they are in R. What is left is the cell's own disagreement with its surroundings.</li>
+  <li><b>Flag</b> the value if its departure is more than <b>5 standard deviations</b> from the cell's other departures (the value itself left out, so an error cannot hide by inflating the spread it is judged against).</li>
 </ol>
+<p><b>A real example from the run.</b> One cell at 56.25°N 74.25°E in October 1920 reads −0.06 °C. Its surroundings that month averaged −4.42 °C, a very cold October across the region. From how this cell has related to its region over 146 Octobers, it was expected to be −4.14 °C. It is 4.08 °C warmer than that, 7.2 standard deviations of its usual disagreement, so it is flagged. A plain "is this year unusual?" check would not flag it: −0.06 °C is a perfectly ordinary October for that cell. It is only odd because everything around it was very cold.</p>
+<p><b>Countries</b> (<code>OUTSIDE_HIST_RANGE</code>) work the same way. A country's reference is the mean of the cells in the boxes it touches plus the boxes around them, the country's own cells left out, so a country is compared with the land around it.</p>
 </div>
 <div class="note">
-  <h4>Result on the real file (1880–2025, cells in a country)</h4>
-  <p>40,007 flagged cell-months, spread evenly: 14,353 in 1880–1950, 14,258 in 1951–2000, 11,396 in 2001–2025 (with the record rule: 973 record highs before 1950 against 8,223 after 2000). <b>61%</b> of the planted errors caught (59% warm, 63% cold), against 47% before. The same rule marks country values <code>OUTSIDE_HIST_RANGE</code> (113 since 1961). <code>qc_cell_range_flags.csv</code> lists for each flag the expected value, the departure and how many standard deviations it is (<code>z_score</code>).</p>
-  <p>Settings: <code>qc_range_window_years</code> (31), <code>qc_range_z</code> (4), <code>qc_range_from_year</code> (flag only recent years, e.g. the year just delivered). The old record rule is still available as <code>qc_range_method = record</code>.</p>
-</div>
-<div class="prose">
-<p><b>How the options compared</b> on the same file, with the same 3,000 planted errors:</p>
+  <h4>Result on the real file (prototype run, 1880–2025)</h4>
+  <p><b>37,876</b> flagged cell-months. Warm and cold flags are balanced in every period, and in a test with 3,000 errors planted in the data the check caught <b>97%</b> of them, against 60% for v0.5 and 47% for v0.4, while flagging the same total. Country values marked <code>OUTSIDE_HIST_RANGE</code> since 1961: 66.</p>
 </div>
 <div class="tablewrap"><table>
-<thead><tr><th>Range check</th><th class="num">Flags</th><th>Spread over time</th><th class="num">Planted errors caught</th></tr></thead>
+<thead><tr><th>Period</th><th class="num">Flags per 100,000 cell-months</th><th class="num">vs 1951–2000</th><th class="num">Warm</th><th class="num">Cold</th></tr></thead>
 <tbody>
-<tr><td>Record rule, not detrended (v0.3–v0.4)</td><td class="num">22,861</td><td>record highs 8× more common after 2000</td><td class="num">47%</td></tr>
-<tr><td>Straight-line detrend + record rule</td><td class="num">31,034</td><td>extra false cold flags 1951–2000 (the line misses the mid-century plateau)</td><td class="num">55%</td></tr>
-<tr><td>31-year running mean + record rule</td><td class="num">34,800</td><td>even</td><td class="num">55%</td></tr>
-<tr><td><b>31-year running mean + 4σ outlier rule (v0.5)</b></td><td class="num"><b>40,007</b></td><td>even</td><td class="num"><b>61%</b></td></tr>
+<tr><td>1880–1900</td><td class="num">149.1</td><td class="num">5.6×</td><td class="num">74.4</td><td class="num">74.6</td></tr>
+<tr><td>1901–1950</td><td class="num">45.5</td><td class="num">1.7×</td><td class="num">21.3</td><td class="num">24.2</td></tr>
+<tr><td>1951–2000</td><td class="num">26.5</td><td class="num">1.0×</td><td class="num">14.0</td><td class="num">12.5</td></tr>
+<tr><td>2001–2020</td><td class="num">40.8</td><td class="num">1.5×</td><td class="num">14.2</td><td class="num">26.6</td></tr>
+<tr><td>2021–2025</td><td class="num">75.4</td><td class="num">2.8×</td><td class="num">33.5</td><td class="num">41.9</td></tr>
 </tbody></table></div>
+<div class="prose">
+<p>The remaining highs are about the data, not the method: warm and cold flags are balanced. The 1880s had few, scattered stations, so their values really are noisier. Recent years are not uniformly high: 2021 and 2022 are at 1.5× and 1.0×, while 2015–16 and 2023–25 (3.8×, 4.3×, 2.3×, 5.6×, 3.9×) were strong El Niño years with patchy regional patterns, possibly with late-reporting stations in 2025.</p>
+<p><b>What it cannot see:</b> an error that shifts a whole region at once (all stations across 1,500 km wrong in the same way), because the reference moves with it. That would need a different kind of check.</p>
+<p><b>How the options compared</b> on the same file, each set to flag the same total (40,007), with the same 3,000 planted errors:</p>
+</div>
+<div class="tablewrap"><table>
+<thead><tr><th>Range check</th><th>Other years used?</th><th>2021–2025 rate vs 1951–2000</th><th class="num">Planted errors caught</th></tr></thead>
+<tbody>
+<tr><td>31-year running mean (v0.5)</td><td>±15 years</td><td>3.5×, mostly warm</td><td class="num">60%</td></tr>
+<tr><td>Straight line within ±15 years</td><td>±15 years</td><td>3.3×, balanced</td><td class="num">58%</td></tr>
+<tr><td>Region, same year, fixed relation</td><td>none</td><td>15×, mostly warm</td><td class="num">89%</td></tr>
+<tr><td><b>Region, same year, with slow drift (v0.6)</b></td><td><b>none</b></td><td><b>2.7×, balanced</b></td><td class="num"><b>97%</b></td></tr>
+</tbody></table></div>
+<div class="prose">
+<p>Settings: <code>qc_range_region_deg</code> (5), <code>qc_range_region_boxes</code> (3), <code>qc_range_region_min_cells</code> (10), <code>qc_range_regional_z</code> (5), <code>qc_range_from_year</code> (flag only recent years). The earlier methods remain available as <code>qc_range_method = detrended_outlier</code> or <code>record</code>.</p>
+</div>
 
 <h3 id="neighbour">The neighbour check (optional)</h3>
 <div class="note">
@@ -541,7 +575,7 @@ html { scroll-behavior: smooth; }
 <tr><th scope="row"><code>value</code></th><td>Temperature anomaly relative to 1951-1980, degC, 3 decimals.</td></tr>
 <tr><th scope="row"><code>coverage</code></th><td>Share (0-1) of the country&#x27;s weight that had data. For seasons and years: mean over their months, a missing month counting 0.</td></tr>
 <tr><th scope="row"><code>coverage_tier</code></th><td>full (coverage &gt;= 0.8), moderate (0.5-0.8), limited (&lt; 0.5).</td></tr>
-<tr><th scope="row"><code>qc_flags</code></th><td>LOW_COVERAGE: coverage &lt; 0.8. OUTSIDE_HIST_RANGE: after removing the warming signal (mean of the same period over the surrounding 31 years), the value departs from what was expected by more than 4 standard deviations of the country&#x27;s other departures. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point.</td></tr>
+<tr><th scope="row"><code>qc_flags</code></th><td>LOW_COVERAGE: coverage &lt; 0.8. OUTSIDE_HIST_RANGE: the value disagrees with the land around the country (country itself left out) in the same period by more than 5 standard deviations of its usual disagreement, after allowing a fixed offset, a scaling and a slow drift. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point.</td></tr>
 </tbody></table></div>
 </div>
 <div class="gfile"><h4><code>giss_csv/&lt;code&gt;.csv, data.zip</code></h4><p>The GISS delivery format: YEAR, JAN..DEC, D-J-F, M-A-M, J-J-A, S-O-N, metANN; 9999.0 = missing; one file per country, named by FAOSTAT code (prototype) or GAUL 2015 code (GISS setup); countries without a FAOSTAT code are named gaul0_code_&lt;GAUL 2024 code&gt;.csv.</p>
@@ -576,14 +610,15 @@ html { scroll-behavior: smooth; }
 </div>
 <div class="gfile"><h4><code>qc_missing_by_month.csv</code></h4><p>Per month: n_target_cells (cells in any country), n_valid_target_cells (of those, with data), n_valid_all_cells (whole grid), share_valid_target.</p>
 </div>
-<div class="gfile"><h4><code>qc_cell_range_flags.csv</code></h4><p>Each cell-month flagged by the range check (default method: detrended_outlier).</p>
+<div class="gfile"><h4><code>qc_cell_range_flags.csv</code></h4><p>Each cell-month flagged by the range check (default method: regional_drift).</p>
 <div class="tablewrap"><table class="gloss"><tbody>
 <tr><th scope="row"><code>year, month, lat, lon, value</code></th><td>The flagged value and its cell centre.</td></tr>
-<tr><th scope="row"><code>expected</code></th><td>What was expected for that cell, calendar month and time: the mean of the same calendar month over the surrounding 31 years (fewer at the start and end of the record), leaving out the value itself. This carries the slow climate signal, including warming.</td></tr>
+<tr><th scope="row"><code>regional_mean</code></th><td>Mean anomaly of the other cells with data in the 3 x 3 block of 5-degree boxes around the cell (about 1,500 km), same month and year.</td></tr>
+<tr><th scope="row"><code>expected</code></th><td>What the cell was expected to be given its surroundings: a + b x regional_mean + c x year, with a (offset), b (how strongly the cell follows its region) and c (slow drift) fitted for this cell and calendar month over the whole record.</td></tr>
 <tr><th scope="row"><code>departure_c</code></th><td>value - expected, degC.</td></tr>
-<tr><th scope="row"><code>direction</code></th><td>above_expected (unusually warm for its time) or below_expected (unusually cold).</td></tr>
-<tr><th scope="row"><code>z_score</code></th><td>How unusual the departure is: |departure - mean of the cell&#x27;s other departures| / their standard deviation. Flagged above 4 (qc_range_z).</td></tr>
-<tr><th scope="row"><code>with qc_range_method = record</code></th><td>The v0.3-v0.4 rule (not detrended) writes instead: direction (above_max / below_min), other_values_bound (highest or lowest value of all other years), margin_c (the margin the record had to beat), exceedance_c (how far beyond that bound).</td></tr>
+<tr><th scope="row"><code>direction</code></th><td>above_expected (warmer than its surroundings imply) or below_expected (colder).</td></tr>
+<tr><th scope="row"><code>z_score</code></th><td>How unusual the departure is: |departure - mean of the cell&#x27;s other departures| / their standard deviation. Flagged above 5 (qc_range_regional_z).</td></tr>
+<tr><th scope="row"><code>other methods</code></th><td>qc_range_method = detrended_outlier (v0.5) writes the same columns without regional_mean (expected = 31-year running mean). qc_range_method = record (v0.3-v0.4) writes direction (above_max / below_min), other_values_bound, margin_c, exceedance_c.</td></tr>
 </tbody></table></div>
 </div>
 <div class="gfile"><h4><code>qc_cell_neighbour_flags.csv</code></h4><p>Each cell-month flagged by the neighbour check. The check is optional and off by default (qc_neighbor_check = false), so this file has only a header unless it is switched on.</p>
@@ -612,7 +647,7 @@ html { scroll-behavior: smooth; }
 <h3>For GISS</h3>
 <ul>
   <li>Confirm that the 0.5° file copies box values (the blockiness); if the box layout is known, the neighbour check could use it directly.</li>
-  <li>Review the range check (31-year window, 4 standard deviations) after looking at a sample of the flags.</li>
+  <li>Review the range check (region of 3 × 3 five-degree boxes, 5 standard deviations) after looking at a sample of the flags, especially in 2015–16 and 2023–25.</li>
   <li>Decide whether to switch the neighbour check on (<code>qc_neighbor_check</code>), after reviewing a sample of its flags at k = 8.</li>
   <li>Decide whether operational QC reports should show only the newly delivered year (<code>qc_range_from_year</code>).</li>
 </ul>
@@ -722,6 +757,32 @@ html { scroll-behavior: smooth; }
     "Computed from the shapes above. A covers " + sumFrac.toFixed(1) + " cells' worth of area. area_fraction counts exactly that; full_cell counts " +
     nFull + " whole cells (" + (nFull / sumFrac).toFixed(1) + "× the true area), " + nShared +
     " of which (marked B) also count fully for country B. Most of the extra weight is sea or B's land.";
+
+  // Region figure: 3 x 3 boxes of 5 degrees, cells as dots, the cell itself highlighted.
+  var rg = document.getElementById("fig-region");
+  if (rg) {
+    var bx = 70, ox = 215, oy = 45;
+    for (var r3 = -1; r3 <= 3; r3++) for (var c3 = -2; c3 <= 4; c3++) {
+      var inR = r3 >= 0 && r3 <= 2 && c3 >= 0 && c3 <= 2;
+      el("rect", {x: ox + c3 * bx, y: oy + r3 * bx, width: bx, height: bx, "class": inR ? "s-a" : "s-sea",
+                  opacity: inR ? .18 : .6, stroke: "var(--line)"}, rg);
+    }
+    var rnd = 7;
+    function rand() { rnd = (rnd * 9301 + 49297) % 233280; return rnd / 233280; }
+    for (var k = 0; k < 140; k++) {
+      var xx2 = ox - 2 * bx + rand() * 7 * bx, yy2 = oy - bx + rand() * 5 * bx;
+      var inside2 = xx2 > ox && xx2 < ox + 3 * bx && yy2 > oy && yy2 < oy + 3 * bx;
+      el("circle", {cx: xx2, cy: yy2, r: 3, "class": inside2 ? "s-in" : "s-dot", opacity: inside2 ? .85 : .4}, rg);
+    }
+    el("rect", {x: ox + bx + 28, y: oy + bx + 28, width: 14, height: 14, "class": "s-cross"}, rg);
+    el("rect", {x: ox, y: oy, width: 3 * bx, height: 3 * bx, fill: "none", stroke: "var(--accent)", "stroke-width": 2.5}, rg);
+    var tl = el("text", {x: ox + 1.5 * bx, y: oy + 3 * bx + 22, "font-size": 13, "text-anchor": "middle"}, rg);
+    tl.textContent = "region: 3 × 3 boxes of 5° (≈1,500 km)";
+    var t5 = el("text", {x: ox + 3 * bx + 8, y: oy + 14, "font-size": 12, "class": "s-muted"}, rg);
+    t5.textContent = "5°";
+    var tc = el("text", {x: ox + 1.5 * bx, y: oy + bx - 6, "font-size": 12, "text-anchor": "middle"}, rg);
+    tc.textContent = "the cell (left out of its own mean)";
+  }
 
   // Scanline figure.
   var sc = document.getElementById("fig-scan");

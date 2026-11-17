@@ -1,4 +1,4 @@
-# GISTEMP to GAUL pipeline (v0.5.0)
+# GISTEMP to GAUL pipeline (v0.6.0)
 
 Python workflow that turns NASA GISS Surface Temperature Analysis (GISTEMP v4) gridded monthly
 anomalies into country values for the FAOSTAT *Temperature change on land* domain, with
@@ -31,7 +31,7 @@ python gistemp_to_gaul.py --config configs/prototype.json --set qc_neighbor_chec
 
 # tests
 python tests/test_synthetic.py           # 20 end-to-end checks on synthetic data (about 1 min)
-python tests/test_pipeline.py            # 28 tests of the v0.2-v0.5 features (about 2 min)
+python tests/test_pipeline.py            # 30 tests of the v0.2-v0.6 features (about 2 min)
 ```
 
 A full run on the GISS 0.5-degree binary takes about 75 seconds and needs about 3.2 GB of memory
@@ -146,9 +146,11 @@ Every setting can be given in a JSON file (`--config`) or on the command line
 | `baseline_start`, `baseline_end`, `baseline_min_years`, `rebaseline`, `std_ddof` | 1951, 1980, 20, false, 1 | baseline statistics |
 | **Quality control** | | |
 | `qc_cell_scope` **new** | `auto` | cells tested by the range check (and the neighbour check when on): `target` (cells in a unit), `all`, `auto` |
-| `qc_range_method` **new** | `detrended_outlier` | `detrended_outlier`: remove the slow climate signal, then flag values far from what was expected; `record`: flag record highs / lows (v0.3-v0.4, not detrended) |
-| `qc_range_window_years` **new** | 31 | running-mean window used to remove the climate signal (centred, the value itself left out) |
-| `qc_range_z` **new** | 4.0 | flag a departure more than this many standard deviations from the cell's other departures |
+| `qc_range_method` **new** | `regional_drift` | `regional_drift`: compare each value with the surrounding land in the same month and year, allowing a fixed offset, a scaling and a slow drift; `detrended_outlier` (v0.5): remove a 31-year running mean, then flag outliers; `record` (v0.3-v0.4): record highs / lows, not detrended |
+| `qc_range_region_deg`, `qc_range_region_boxes` **new** | 5.0, 3 | `regional_drift`: the region is a block of 3 x 3 boxes of 5 degrees (about 1,500 km) centred on the cell's box |
+| `qc_range_region_min_cells` **new** | 10 | `regional_drift`: fewest other cells with data needed in the region |
+| `qc_range_regional_z` **new** | 5.0 | `regional_drift`: flag a departure more than this many standard deviations from the cell's other departures |
+| `qc_range_window_years`, `qc_range_z` **new** | 31, 4.0 | `detrended_outlier`: running-mean window and threshold |
 | `qc_range_min_years` | 30 | minimum other years of record for the range check |
 | `qc_range_margin_mode`, `qc_range_margin_k`, `qc_range_margin_c` | `scaled_std`, 1.5, 0.5 | margin of the `record` method: k x the std of that cell and calendar month, or a fixed value (degC) |
 | `qc_range_from_year` **new** | none | flag only values from this year on (e.g. the newly delivered year); the whole record is still the reference |
@@ -187,8 +189,8 @@ Columns of the long table: country code and name (and ISO3 / continent for GAUL 
 Meteorological year, Calendar year), `period_type`, `element`, `unit` (degC), `value` (anomaly
 vs 1951-1980), `coverage` (0-1, share of the country's weight with data; for seasons and years
 the mean over their months, a missing month counting 0), `coverage_tier`, `qc_flags`
-(`LOW_COVERAGE` coverage below 0.8; `OUTSIDE_HIST_RANGE` value far from what was expected for the country and period, after
-removing the warming signal;
+(`LOW_COVERAGE` coverage below 0.8; `OUTSIDE_HIST_RANGE` value that disagrees with the land around the country that month by more than
+usual;
 `FLAGGED_CELLS` >= 10% of the weight comes from cells flagged by the cell checks (range, implausible
 magnitude, and the neighbour check when it is on);
 `SUBGRID_UNIT` country smaller than the sampling resolution).
@@ -199,7 +201,7 @@ magnitude, and the neighbour check when it is on);
 |---|---|---|
 | Structure | grid size and spacing, time axis, record markers, values above 20 degC in magnitude | |
 | Missing data | share of country cells with data in each month; warns if the latest month is clearly less complete than the previous 12 (a broken update) | 0.05 drop |
-| Range | for each cell and calendar month, removes the slow climate signal (mean of the same month over the surrounding 31 years, without the value itself) and flags a value whose departure is unusually large, so it finds errors rather than warming | more than 4 standard deviations from the cell's other departures, >= 30 years |
+| Range | compares each cell (and country) with the mean of the land around it in the same month and year (about 1,500 km; itself left out), allowing a fixed offset, a scaling and a slow linear drift fitted over the whole record; flags values that disagree with their surroundings much more than usual. Warming and region-wide swings cancel, and no time window is used, so the first and last years are not biased | more than 5 standard deviations from the cell's other departures, >= 30 years |
 | Neighbours (optional, **off by default**) | flags a cell that differs from the median of its 8 neighbours about 250 km away by much more than it usually does; switch on with `qc_neighbor_check = true` | 8 x the leave-one-out std of its usual difference, per calendar month; >= 3 neighbours |
 | Propagation | a country value gets `FLAGGED_CELLS` when flagged cells (range, implausible, and neighbour when on) carry >= 10% of its weight | |
 | Boundaries | empty or invalid geometries, duplicate codes, overlapping polygons, units smaller than a sample spacing; mask statistics for `giss_mask` | |
@@ -222,10 +224,14 @@ Flags mark values for review; no check ever changes or removes a value.
   its smaller cells follow country borders more closely. It is also why the optional neighbour
   check compares cells about 250 km apart rather than adjacent ones.
 * QC thresholds were tuned on the February 2026 binary. Prototype run with the defaults:
-  40,007 range flags (spread evenly over the record), 113 country values with
-  `OUTSIDE_HIST_RANGE` and 1,241 with `FLAGGED_CELLS` since 1961. In a test with 3,000
-  planted errors of 4 standard deviations the detrended check caught 61% (the v0.4 record rule
-  47%). The thresholds are settings, to be revisited with FAO; flags never change values.
+  37,876 range flags (warm and cold balanced in every period), 66 country values with
+  `OUTSIDE_HIST_RANGE` and 803 with `FLAGGED_CELLS` since 1961. In a test with 3,000 planted
+  errors the regional check caught 97% (v0.5 running mean 60%, v0.4 record rule 47%). Flag rates
+  are higher in the sparse 1880s and in some recent years (2015-16, 2023-25: strong El Nino years,
+  possibly late-reporting stations), with warm and cold flags balanced. The thresholds are
+  settings, to be revisited with FAO; flags never change values.
+* The regional range check cannot see an error that shifts a whole region (about 1,500 km) at
+  once, because the reference moves with it.
 * Station counts per country, uncertainty estimates and admin-1 outputs are not included.
 
 ## Provenance and reproducibility

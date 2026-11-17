@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
@@ -195,7 +195,15 @@ class Config:
     qc_abs_plausible_c: float = 20.0     # |anomaly| above this is implausible
     # Range check: flags values far outside what is normal for that cell (or country) and
     # calendar month.
-    qc_range_method: str = "detrended_outlier"  # "detrended_outlier": remove the slow climate
+    qc_range_method: str = "regional_drift"  # "regional_drift": compare each value with the mean
+                                         # of the land around it (region of qc_range_region_boxes
+                                         # x qc_range_region_boxes boxes of qc_range_region_deg) in
+                                         # the SAME month and year, allowing an offset, a scaling
+                                         # and a slow linear drift fitted over the whole record (no
+                                         # time window); flag a departure more than
+                                         # qc_range_regional_z standard deviations from the cell's
+                                         # other departures.
+                                         # "detrended_outlier" (v0.5): remove the slow climate
                                          # signal (running mean of the same calendar month over
                                          # qc_range_window_years, without the value itself), then
                                          # flag a departure more than qc_range_z standard
@@ -204,6 +212,11 @@ class Config:
                                          # runner-up by a margin (v0.3-v0.4; not detrended)
     qc_range_window_years: int = 31      # running-mean window (centred; shorter at the ends)
     qc_range_z: float = 4.0              # threshold in standard deviations (detrended_outlier)
+    qc_range_region_deg: float = 5.0     # regional_drift: size of the boxes the region is built of
+    qc_range_region_boxes: int = 3       # regional_drift: region = this many boxes on a side
+                                         # (odd), centred on the cell's box (3 x 5 deg ~ 1,500 km)
+    qc_range_region_min_cells: int = 10  # regional_drift: fewest cells with data in the region
+    qc_range_regional_z: float = 5.0     # regional_drift: threshold in standard deviations
     qc_range_margin_mode: str = "scaled_std"  # "scaled_std": margin = qc_range_margin_k x the
                                          # standard deviation of that cell and calendar month;
                                          # "fixed": qc_range_margin_c everywhere (v0.1-v0.2)
@@ -326,7 +339,7 @@ def validate_config(cfg: Config) -> None:
                "giss_csv_key": ("faostat", "gaul2024", "gaul2015"),
                "qc_neighbor_threshold_mode": ("fixed", "difference_std", "anomaly_std"),
                "qc_range_margin_mode": ("fixed", "scaled_std"),
-               "qc_range_method": ("detrended_outlier", "record"),
+               "qc_range_method": ("regional_drift", "detrended_outlier", "record"),
                "gistemp_format": ("auto", "netcdf", "giss_binary"),
                "qc_cell_scope": ("auto", "target", "all"),
                "weights_algorithm": ("scanline", "point_in_polygon")}
@@ -337,8 +350,10 @@ def validate_config(cfg: Config) -> None:
         raise ValueError("gistemp_format giss_binary needs gistemp_file (path of the binary)")
     if cfg.chunk_months < 1:
         raise ValueError("chunk_months must be >= 1")
-    if cfg.qc_range_window_years < 3 or cfg.qc_range_z <= 0:
-        raise ValueError("qc_range_window_years must be >= 3 and qc_range_z > 0")
+    if cfg.qc_range_window_years < 3 or cfg.qc_range_z <= 0 or cfg.qc_range_regional_z <= 0:
+        raise ValueError("qc_range_window_years must be >= 3, qc_range_z and qc_range_regional_z > 0")
+    if cfg.qc_range_region_boxes < 1 or cfg.qc_range_region_boxes % 2 == 0 or cfg.qc_range_region_deg <= 0:
+        raise ValueError("qc_range_region_boxes must be an odd number >= 1 and qc_range_region_deg > 0")
     if not 0 <= cfg.coverage_tier_moderate <= cfg.coverage_tier_full <= 1:
         raise ValueError("need 0 <= coverage_tier_moderate <= coverage_tier_full <= 1")
     if cfg.boundary_source == "giss_mask":
@@ -1779,11 +1794,158 @@ def loo_zscore(R: np.ndarray, min_n: int) -> np.ndarray:
     return np.where(ok & (n1 >= min_n), z, np.nan)
 
 
+def region_boxes(lat: np.ndarray, lon: np.ndarray, box_deg: float):
+    """Box row / column of each cell (boxes of box_deg degrees) and the number of box rows / columns."""
+    nbi, nbj = int(np.ceil(180 / box_deg)), int(np.ceil(360 / box_deg))
+    bi = np.clip(np.floor((np.asarray(lat) + 90) / box_deg).astype(int), 0, nbi - 1)
+    bj = np.clip(np.floor((np.asarray(lon) + 180) / box_deg).astype(int), 0, nbj - 1)
+    return bi, bj, nbi, nbj
+
+
+def box_neighbourhood_sum(A: np.ndarray, h: int) -> np.ndarray:
+    """Sum over the (2h+1) x (2h+1) block of boxes around every box; A is (rows, nbi, nbj).
+    Longitude wraps; latitude stops at the poles."""
+    nbi = A.shape[1]
+    P = np.pad(A, ((0, 0), (h, h), (0, 0)))
+    out = np.zeros_like(A)
+    for di in range(-h, h + 1):
+        band = P[:, h + di:h + di + nbi, :]
+        for dj in range(-h, h + 1):
+            out += np.roll(band, dj, axis=2)
+    return out
+
+
+def regional_reference(Y: np.ndarray, bi, bj, nbi: int, nbj: int, cfg: Config) -> np.ndarray:
+    """
+    For values Y (rows = time steps, columns = cells): the mean of all OTHER cells with data in
+    the block of qc_range_region_boxes x qc_range_region_boxes boxes around each cell's box, in
+    the same time step. NaN where fewer than qc_range_region_min_cells other cells have data.
+    """
+    rows, n = Y.shape
+    ok = ~np.isnan(Y)
+    Y0 = np.where(ok, Y, 0.0)
+    box = bi * nbj + bj
+    idx = np.arange(rows)[:, None] * (nbi * nbj) + box[None, :]
+    S = np.bincount(idx.ravel(), weights=Y0.ravel(), minlength=rows * nbi * nbj).reshape(rows, nbi, nbj)
+    C = np.bincount(idx[ok], minlength=rows * nbi * nbj).reshape(rows, nbi, nbj).astype(float)
+    h = cfg.qc_range_region_boxes // 2
+    NS = box_neighbourhood_sum(S, h).reshape(rows, -1)[:, box] - Y0
+    NC = box_neighbourhood_sum(C, h).reshape(rows, -1)[:, box] - ok
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(NC >= cfg.qc_range_region_min_cells, NS / np.maximum(NC, 1), np.nan)
+
+
+def drift_departures(Y: np.ndarray, R: np.ndarray, min_n: int) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Along axis 0 (years), per column: least-squares fit Y = a + b R + c t over every year where
+    both are present (t = years, so c is a slow linear drift between the series and its
+    reference). Returns (expected = a + b R + c t, departure = Y - expected); NaN where Y or R
+    is missing or fewer than min_n + 1 years are available. Every year has the same weight:
+    there is no moving window, so the first and last years are treated like any other.
+    """
+    shape = Y.shape
+    Y2, R2 = Y.reshape(shape[0], -1).astype(np.float64), R.reshape(shape[0], -1).astype(np.float64)
+    ok = ~np.isnan(Y2) & ~np.isnan(R2)
+    t = ((np.arange(shape[0]) - (shape[0] - 1) / 2) / 50.0)[:, None] * np.ones((1, Y2.shape[1]))
+    one = ok.astype(np.float64)
+    r = np.where(ok, R2, 0.0)
+    tt = np.where(ok, t, 0.0)
+    y = np.where(ok, Y2, 0.0)
+    cols = (one, r, tt)
+    G = np.empty((Y2.shape[1], 3, 3))
+    hvec = np.empty((Y2.shape[1], 3))
+    for i in range(3):
+        hvec[:, i] = (cols[i] * y).sum(axis=0)
+        for j in range(i, 3):
+            G[:, i, j] = G[:, j, i] = (cols[i] * cols[j]).sum(axis=0)
+    n = ok.sum(axis=0)
+    det = np.linalg.det(G)
+    good = (n >= min_n + 1) & (np.abs(det) > 1e-9 * np.maximum(np.abs(G[:, 1, 1]) * n * n, 1e-12))
+    coef = np.full((Y2.shape[1], 3), np.nan)
+    if good.any():
+        coef[good] = np.linalg.solve(G[good], hvec[good][..., None])[..., 0]
+    expected = coef[:, 0] + coef[:, 1] * R2 + coef[:, 2] * t
+    expected = np.where(ok, expected, np.nan)
+    return expected.reshape(shape), (Y2 - expected).reshape(shape)
+
+
+def _qc_range_regional(X: np.ndarray, grid, target: np.ndarray, cfg: Config) -> tuple[pd.DataFrame, np.ndarray]:
+    """qc_range_method "regional_drift" for the target cells (one calendar month at a time)."""
+    nt, n = X.shape
+    nlon = len(grid.lon)
+    lat, lon = grid.lat[target // nlon], grid.lon[target % nlon]
+    bi, bj, nbi, nbj = region_boxes(lat, lon, cfg.qc_range_region_deg)
+    flags = np.zeros((nt, n), dtype=bool)
+    year_of = grid.years[::12]
+    rows = []
+    for m in range(12):
+        Y = X[m::12].astype(np.float64)                       # (years, cells)
+        R = regional_reference(Y, bi, bj, nbi, nbj, cfg)
+        expected, dep = drift_departures(Y, R, cfg.qc_range_min_years)
+        z = loo_zscore(dep, cfg.qc_range_min_years)
+        f = np.nan_to_num(z) > cfg.qc_range_regional_z
+        if cfg.qc_range_from_year is not None:
+            f &= (year_of >= cfg.qc_range_from_year)[:, None]
+        flags[m::12] = f
+        yi, ci = np.nonzero(f)
+        if yi.size:
+            rows.append(pd.DataFrame({
+                "year": year_of[yi], "month": m + 1, "lat": lat[ci], "lon": lon[ci],
+                "value": Y[yi, ci].round(3), "regional_mean": R[yi, ci].round(3),
+                "expected": expected[yi, ci].round(3), "departure_c": dep[yi, ci].round(3),
+                "direction": np.where(dep[yi, ci] > 0, "above_expected", "below_expected"),
+                "z_score": z[yi, ci].round(2)}))
+    cols = ["year", "month", "lat", "lon", "value", "regional_mean", "expected", "departure_c",
+            "direction", "z_score"]
+    if not rows:
+        return pd.DataFrame(columns=cols), flags
+    df = pd.concat(rows, ignore_index=True).sort_values(["year", "month", "lat", "lon"])
+    return df.reset_index(drop=True), flags
+
+
+def unit_regional_reference(X: np.ndarray, grid, target: np.ndarray, pu: np.ndarray, pt: np.ndarray,
+                            n_units: int, cfg: Config) -> np.ndarray:
+    """
+    Monthly reference series for each unit (country): the mean of the cells with data in the
+    boxes the unit touches plus the surrounding boxes (qc_range_region_boxes // 2 on every
+    side), leaving out the unit's own cells. (n_units, n_time); NaN where fewer than
+    qc_range_region_min_cells such cells have data.
+    """
+    nt, n = X.shape
+    nlon = len(grid.lon)
+    bi, bj, nbi, nbj = region_boxes(grid.lat[target // nlon], grid.lon[target % nlon], cfg.qc_range_region_deg)
+    nbox = nbi * nbj
+    box = bi * nbj + bj
+    own = pd.DataFrame({"u": pu, "c": pt}).drop_duplicates()
+    ou, oc = own["u"].values, own["c"].values
+    touched = np.zeros((n_units, nbi, nbj))
+    touched[ou, bi[oc], bj[oc]] = 1.0
+    M = (box_neighbourhood_sum(touched, cfg.qc_range_region_boxes // 2) > 0).reshape(n_units, nbox).astype(float)
+    out = np.full((n_units, nt), np.nan)
+    for t0 in range(0, nt, cfg.chunk_months):
+        x = X[t0:t0 + cfg.chunk_months].astype(np.float64)
+        rows = x.shape[0]
+        ok = ~np.isnan(x)
+        x0 = np.where(ok, x, 0.0)
+        idx = np.arange(rows)[:, None] * nbox + box[None, :]
+        S = np.bincount(idx.ravel(), weights=x0.ravel(), minlength=rows * nbox).reshape(rows, nbox)
+        C = np.bincount(idx[ok], minlength=rows * nbox).reshape(rows, nbox).astype(float)
+        num, cnt = S @ M.T, C @ M.T
+        for k in range(rows):
+            num[k] -= np.bincount(ou, weights=x0[k, oc], minlength=n_units)
+            cnt[k] -= np.bincount(ou, weights=ok[k, oc].astype(float), minlength=n_units)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[:, t0:t0 + rows] = np.where(cnt >= cfg.qc_range_region_min_cells,
+                                            num / np.maximum(cnt, 1), np.nan).T
+    return out
+
+
 def qc_range_target(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
                     block: int = 20000) -> tuple[pd.DataFrame, np.ndarray]:
     """
     Range check on the target cells, processed in blocks of cells.
-    qc_range_method "detrended_outlier" (default): for each cell and calendar month, the slow
+    qc_range_method "regional_drift" (default): see _qc_range_regional and drift_departures.
+    qc_range_method "detrended_outlier": for each cell and calendar month, the slow
     climate signal is removed with a leave-one-out running mean over qc_range_window_years, and
     a value is flagged when its departure is more than qc_range_z standard deviations from the
     cell's other departures (above_expected / below_expected).
@@ -1792,6 +1954,8 @@ def qc_range_target(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
     """
     if cfg.qc_range_method == "record":
         return _qc_range_record(X, grid, target, cfg, block)
+    if cfg.qc_range_method == "regional_drift":
+        return _qc_range_regional(X, grid, target, cfg)
     nt, n = X.shape
     n_y = nt // 12
     nlon = len(grid.lon)
@@ -1910,8 +2074,20 @@ def aggregate_pairs(X: np.ndarray, flags: np.ndarray, pu: np.ndarray, pt: np.nda
     return {"value": val, "coverage": cov, "flag_share": share}
 
 
-def qc_unit_range(p: np.ndarray, cfg: Config, years: np.ndarray | None = None) -> np.ndarray:
-    """Range check on unit series (unit, year, period), same rule as the cell check."""
+def qc_unit_range(p: np.ndarray, cfg: Config, years: np.ndarray | None = None,
+                  p_ref: np.ndarray | None = None) -> np.ndarray:
+    """Range check on unit series (unit, year, period), same rule as the cell check. For
+    regional_drift, p_ref holds each unit's reference series (unit_regional_reference turned
+    into the same periods)."""
+    if cfg.qc_range_method == "regional_drift":
+        if p_ref is None:
+            raise ValueError("regional_drift needs the units' reference series (p_ref)")
+        _, dep = drift_departures(np.moveaxis(p, 1, 0), np.moveaxis(p_ref, 1, 0), cfg.qc_range_min_years)
+        z = loo_zscore(dep.reshape(dep.shape[0], -1), cfg.qc_range_min_years).reshape(dep.shape)
+        out = np.moveaxis(np.nan_to_num(z) > cfg.qc_range_regional_z, 0, 1)
+        if cfg.qc_range_from_year is not None and years is not None:
+            out &= (np.asarray(years) >= cfg.qc_range_from_year)[None, :, None]
+        return out
     if cfg.qc_range_method == "detrended_outlier":
         d = np.moveaxis(p, 1, 0).astype(np.float64)                 # (year, unit, period)
         _, dep = detrended_departures(d, cfg.qc_range_window_years)
@@ -2311,6 +2487,13 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
 def range_rule_text(cfg: Config) -> str:
     since = (f"; only values from {cfg.qc_range_from_year} on are flagged"
              if cfg.qc_range_from_year is not None else "")
+    if cfg.qc_range_method == "regional_drift":
+        size = cfg.qc_range_region_boxes * cfg.qc_range_region_deg
+        return (f"compared with the mean of the surrounding land in the same month and year (a region "
+                f"of about {size:g} x {size:g} degrees, the cell or country itself left out), allowing a "
+                f"fixed offset, a scaling and a slow linear drift fitted over the whole record, a "
+                f"departure more than {cfg.qc_range_regional_z:g} standard deviations from the other "
+                f"departures (>= {cfg.qc_range_min_years} other years){since}")
     if cfg.qc_range_method == "detrended_outlier":
         return (f"after removing the slow climate signal (mean of the same calendar month over the "
                 f"surrounding {cfg.qc_range_window_years} years, without the value itself), a departure "
@@ -2375,7 +2558,10 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
     L += ["## 4. Unusual values (range check)", "",
           f"Rule: {range_rule_text(cfg)}. Cell level: **{n_range}** flagged cell-months "
           "(`qc_cell_range_flags.csv`; country level: `OUTSIDE_HIST_RANGE` in the long table). "
-          + ("The warming signal is removed first, so flags point to values that are unusual for "
+          + ("The warming signal and the year-to-year swings shared by a whole region cancel out, so "
+             "flags point to values that disagree with their surroundings. "
+             if cfg.qc_range_method == "regional_drift" else
+             "The warming signal is removed first, so flags point to values that are unusual for "
              "their time, not to warming itself. " if cfg.qc_range_method == "detrended_outlier" else
              "Under ongoing warming recent record highs are expected. ")
           + "Flags are for review; values are not changed.", "",
@@ -2530,7 +2716,12 @@ def run(cfg: Config) -> Path:
             p_cov = period_values(mcov, cfg, reducer="min")
             p_flag = np.nan_to_num(period_values(flagged_month, cfg, reducer="mean")) > 0
         p_val = mask_unpublished(p_val, grid.n_published)
-        p_range = qc_unit_range(p_val, cfg, years)
+        p_ref = None
+        if cfg.qc_range_method == "regional_drift":
+            ref = unit_regional_reference(X, grid, target, pu, pt, len(units), cfg)
+            p_ref = mask_unpublished(period_values_giss(ref, cfg) if cfg.period_rules == "giss"
+                                     else period_values(ref, cfg), grid.n_published)
+        p_range = qc_unit_range(p_val, cfg, years, p_ref)
         sub = (units["weight_method"] == "subgrid_fallback").values
         b_mean, b_std = baseline_stats(p_val, years, cfg)
 

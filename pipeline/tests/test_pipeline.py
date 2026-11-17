@@ -596,6 +596,67 @@ def test_neighbour_distance_steps():
     assert (g.neighbour_index(top, 360, 720, np.array([4]), np.array([4]))[0] == -1).sum() == 3
 
 
+def _regional_test_data(seed=8, ny=100):
+    """20 x 20 cells of 0.5 degree (40-50N, 0-10E) sharing a regional signal that warms by
+    3 degC over the last 30 years; cell 0 warms 1 degC more than its region; two planted errors
+    at the very start and the very end of the record."""
+    rng = np.random.default_rng(seed)
+    lat = np.repeat(40.25 + 0.5 * np.arange(20), 20)
+    lon = np.tile(0.25 + 0.5 * np.arange(20), 20)
+    n = len(lat)
+    years = np.repeat(np.arange(1900, 1900 + ny), 12)
+    trend = np.repeat(np.where(np.arange(ny) < ny - 30, 0.0, (np.arange(ny) - (ny - 30)) * 0.1), 12)
+    region = 1.5 * rng.normal(size=ny * 12) + trend
+    X = (region[:, None] + 0.3 * rng.normal(size=(ny * 12, n)) + rng.normal(size=n)[None, :]).astype("float32")
+    X[:, 0] += np.linspace(0, 1, ny * 12).astype("float32")              # drifting cell
+    X[0 * 12 + 2, 7] += 2.5                                             # March of the first year
+    X[(ny - 1) * 12 + 9, 123] -= 2.5                                    # October of the last year
+    cells = ((lat + 89.75) / 0.5).astype(int) * 720 + ((lon + 179.75) / 0.5).astype(int)
+    order = np.argsort(cells)
+    grid = type("G", (), {"years": years, "lat": -89.75 + 0.5 * np.arange(360),
+                          "lon": -179.75 + 0.5 * np.arange(720)})()
+    return X[:, order], cells[order], grid, order
+
+
+def test_range_regional_drift():
+    """Default range check: errors at the very start and end of the record are flagged, while
+    the shared regional swings, the warming and a cell that warms faster than its region are not.
+    The regional reference leaves the cell itself out."""
+    X, target, grid, order = _regional_test_data()
+    pos = {c: k for k, c in enumerate(order)}
+    df, f = g.qc_range_target(X, grid, target, g.Config())
+    assert g.Config().qc_range_method == "regional_drift"
+    assert f[2, pos[7]] and f[99 * 12 + 9, pos[123]]
+    assert f.sum() <= 3, f.sum()                                        # nothing else (beyond chance)
+    assert not f[:, pos[0]].any()                                       # drifting cell is fine
+    assert set(df.columns) >= {"regional_mean", "expected", "departure_c", "z_score", "direction"}
+    assert set(df.direction) <= {"above_expected", "below_expected"}
+    # reference = mean of the OTHER cells in the 3 x 3 block of 5-degree boxes (all 400 cells here)
+    bi, bj, nbi, nbj = g.region_boxes(grid.lat[target // 720], grid.lon[target % 720], 5.0)
+    R = g.regional_reference(X[:12].astype(float), bi, bj, nbi, nbj, g.Config())
+    assert np.allclose(R[0, 5], (X[0].astype(float).sum() - X[0, 5]) / 399, atol=1e-9)
+
+
+def test_range_regional_drift_countries():
+    """Country series are compared with the land around the country (its own cells left out)."""
+    X, target, grid, order = _regional_test_data()
+    pos = {c: k for k, c in enumerate(order)}
+    a = [pos[c] for c in range(200)]                                    # unit 0: southern half
+    b = [pos[c] for c in range(200, 400)]                               # unit 1: northern half
+    pu = np.array([0] * 200 + [1] * 200)
+    pt = np.array(a + b)
+    ref = g.unit_regional_reference(X, grid, target, pu, pt, 2, g.Config())
+    assert np.allclose(ref[0, 0], X[0, b].astype(float).mean(), atol=1e-6)   # unit 0's reference = unit 1
+    val = np.stack([X[:, a].mean(axis=1), X[:, b].mean(axis=1)]).astype(float)
+    val[0, 50 * 12 + 4] += 2.0                                          # bad country month
+    cfg = g.Config(period_rules="strict")
+    pv, pr = g.period_values(val, cfg), g.period_values(ref, cfg)
+    u = g.qc_unit_range(pv, cfg, np.arange(1900, 2000), pr)
+    assert u[0, 50, 4]                                                  # May 1950 ...
+    ui, yi, _ = np.nonzero(u)                                           # ... and the season / years
+    assert (ui == 0).all() and (yi == 50).all()                         # containing it, nothing else
+
+
 def test_range_detrended_outlier():
     """Default range check: after removing a strong warming trend with the leave-one-out running
     mean, planted errors are flagged (early and late, warm and cold) but the warm recent years
@@ -611,7 +672,7 @@ def test_range_detrended_outlier():
     X[(115 * 12) + 1, 1] -= 2.5                      # February 2015, cold error
     grid = type("G", (), {"years": years, "lat": np.full(3, 0.25), "lon": np.array([0.25, 0.75, 1.25])})()
     target = np.arange(3)
-    df, f = g.qc_range_target(X, grid, target, g.Config())
+    df, f = g.qc_range_target(X, grid, target, g.Config(qc_range_method="detrended_outlier"))
     assert f[10 * 12 + 6, 0] and f[115 * 12 + 1, 1]
     assert f.sum() <= 4, f.sum()                     # nothing else (beyond chance)
     assert set(df.columns) >= {"expected", "departure_c", "z_score", "direction"}
@@ -629,9 +690,9 @@ def test_range_detrended_outlier():
     assert not fs[10 * 12 + 6, 0] and not fs[115 * 12 + 1, 1]
     # country series use the same rule
     p = X.reshape(ny, 12, 3).transpose(2, 0, 1)
-    u = g.qc_unit_range(p, g.Config(), np.arange(1900, 1900 + ny))
+    u = g.qc_unit_range(p, g.Config(qc_range_method="detrended_outlier"), np.arange(1900, 1900 + ny))
     assert u[0, 10, 6] and u[1, 115, 1]
-    u2 = g.qc_unit_range(p, g.Config(qc_range_from_year=2000), np.arange(1900, 1900 + ny))
+    u2 = g.qc_unit_range(p, g.Config(qc_range_method="detrended_outlier", qc_range_from_year=2000), np.arange(1900, 1900 + ny))
     assert not u2[:, :100].any() and u2[1, 115, 1]
 
 

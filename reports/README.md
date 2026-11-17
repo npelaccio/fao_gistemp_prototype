@@ -134,7 +134,7 @@ The main output: one row per country x year x period that has a value (rows with
 | `value` | Temperature anomaly relative to 1951-1980, degC, 3 decimals. |
 | `coverage` | Share (0-1) of the country's weight that had data. For seasons and years: mean over their months, a missing month counting 0. |
 | `coverage_tier` | full (coverage >= 0.8), moderate (0.5-0.8), limited (< 0.5). |
-| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: after removing the warming signal (mean of the same period over the surrounding 31 years), the value departs from what was expected by more than 4 standard deviations of the country's other departures. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point. |
+| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: the value disagrees with the land around the country (country itself left out) in the same period by more than 5 standard deviations of its usual disagreement, after allowing a fixed offset, a scaling and a slow drift. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point. |
 
 ### `giss_csv/<code>.csv, data.zip`
 
@@ -183,16 +183,17 @@ Per month: n_target_cells (cells in any country), n_valid_target_cells (of those
 
 ### `qc_cell_range_flags.csv`
 
-Each cell-month flagged by the range check (default method: detrended_outlier).
+Each cell-month flagged by the range check (default method: regional_drift).
 
 | Column | Meaning |
 |---|---|
 | `year, month, lat, lon, value` | The flagged value and its cell centre. |
-| `expected` | What was expected for that cell, calendar month and time: the mean of the same calendar month over the surrounding 31 years (fewer at the start and end of the record), leaving out the value itself. This carries the slow climate signal, including warming. |
+| `regional_mean` | Mean anomaly of the other cells with data in the 3 x 3 block of 5-degree boxes around the cell (about 1,500 km), same month and year. |
+| `expected` | What the cell was expected to be given its surroundings: a + b x regional_mean + c x year, with a (offset), b (how strongly the cell follows its region) and c (slow drift) fitted for this cell and calendar month over the whole record. |
 | `departure_c` | value - expected, degC. |
-| `direction` | above_expected (unusually warm for its time) or below_expected (unusually cold). |
-| `z_score` | How unusual the departure is: |departure - mean of the cell's other departures| / their standard deviation. Flagged above 4 (qc_range_z). |
-| `with qc_range_method = record` | The v0.3-v0.4 rule (not detrended) writes instead: direction (above_max / below_min), other_values_bound (highest or lowest value of all other years), margin_c (the margin the record had to beat), exceedance_c (how far beyond that bound). |
+| `direction` | above_expected (warmer than its surroundings imply) or below_expected (colder). |
+| `z_score` | How unusual the departure is: |departure - mean of the cell's other departures| / their standard deviation. Flagged above 5 (qc_range_regional_z). |
+| `other methods` | qc_range_method = detrended_outlier (v0.5) writes the same columns without regional_mean (expected = 31-year running mean). qc_range_method = record (v0.3-v0.4) writes direction (above_max / below_min), other_values_bound, margin_c, exceedance_c. |
 
 ### `qc_cell_neighbour_flags.csv`
 

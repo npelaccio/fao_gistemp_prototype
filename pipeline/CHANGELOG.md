@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.0 (November 2026)
+
+### Changed
+- **Range check compares each value with its surroundings** (`qc_range_method = regional_drift`,
+  default). Reference = mean of the other cells with data in a block of 3 x 3 boxes of 5 degrees
+  around the cell (`qc_range_region_boxes`, `qc_range_region_deg`; about 1,500 km), in the same
+  month and year. Per cell and calendar month, value = a + b x reference + c x year is fitted over
+  the whole record (offset, scaling, slow linear drift); a departure more than 5 standard
+  deviations (`qc_range_regional_z`) from the cell's other departures is flagged. No time window,
+  so the start and end of the record are treated like any other year.
+- Why: the v0.5 running mean is one-sided at the end of the record and lags behind the warming,
+  so 2021-2025 had 3.5 times the flag rate of 1951-2000, almost all warm flags (92 vs 26 per
+  100,000 cell-months). Station coverage was unchanged, so this was a method bias, not station loss.
+  With the regional check, warm and cold flags are balanced in every period, and 97% of 3,000
+  planted test errors are caught (v0.5: 60%) at the same number of flags.
+- Countries (`OUTSIDE_HIST_RANGE`): reference = mean of the cells in the boxes the country
+  touches plus the surrounding boxes, the country's own cells left out; same fit and threshold.
+- Prototype run: 37,876 cell flags; 66 country values `OUTSIDE_HIST_RANGE`, 803 `FLAGGED_CELLS`
+  since 1961; about 115 s.
+- `qc_cell_range_flags.csv` gains `regional_mean`; `expected` is now a + b x regional mean + c x year.
+- The v0.5 method remains as `qc_range_method = detrended_outlier`.
+
 ## 0.5.0 (November 2026)
 
 ### Changed
