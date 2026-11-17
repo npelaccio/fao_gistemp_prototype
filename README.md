@@ -30,7 +30,8 @@ fao_gistemp_prototype/
 ├── reports/                   all results (see reports/README.md for every column)
 ├── tests/test_comparison.py   tests of crosswalk.py and configure.py
 ├── outputs/, cache/           run outputs and caches (not under version control)
-└── GUIDE.html                 plain-language explanation of everything (open in a browser)
+├── GUIDE.html                 plain-language explanation of everything (open in a browser)
+└── tools/clean_mac_metadata.sh   removes macOS ._ files from .git (exFAT drives)
 ```
 
 ## Results in one table
@@ -55,6 +56,44 @@ rules, no coverage threshold):
 1961-2025. The latitude-weight change alone: at most 0.005 degC. Trend differences A -> C: at
 most 0.04 degC per decade. For comparison, GISTEMP's own revisions between GISS's 2024 and 2025
 deliveries moved 25% of all values by more than 0.1 degC.
+
+## Using this repository on another machine
+
+The repository holds code, configuration, reports and documentation only. The input data are
+**not** included (they are large, or come under their own terms of use) and must be obtained
+separately:
+
+| Input (key in `config_master.json` "paths") | Source |
+|---|---|
+| `BINARY`: GISS 0.5-degree binary `out_data_ghcnv4_ersstv5.250` | GISS (the file used for the FAO deliveries) |
+| `MASK`: GISS country mask `grid_data.npy` | GISS |
+| `GISS_OUTPUT`, `GISS_OUTPUT_ZIP`, `PREVIOUS_RUN`: GISS deliveries to FAO | GISS |
+| `MAPPING`, `GAUL2015_NAMES`, `GAUL2015_SHP`: FAO GAUL 2015 code table, names, polygons | FAO / GISS |
+| `GAUL2024_SHP`: FAO GAUL 2024 level 1 (all shapefile parts) | FAO (GAUL 2024 release) |
+| `NETCDF_2DEG`: public GISTEMP 250 km netCDF (optional) | data.giss.nasa.gov (`gistemp250_GHCNv4.nc.gz`) |
+
+Steps:
+
+```bash
+git clone <repository URL> && cd fao_gistemp_prototype
+conda env create -f pipeline/environment.yml && conda activate gistemp-gaul
+# edit the "paths" section of config_master.json to where the inputs are on this machine
+python configure.py                  # rewrites every config file with the new paths
+python configure.py --check          # config files match the master
+python pipeline/tests/test_synthetic.py && python pipeline/tests/test_pipeline.py
+```
+
+Tests marked `[real]` are skipped when an input file is not found. The paths committed in the
+config files point to the development drive (`/Volumes/Crucial X10/...`); `configure.py`
+replaces them.
+
+**On an exFAT or FAT drive** (as during development), macOS writes `._*` metadata files next to
+every file, also inside `.git`, where they can look like broken branch names and make a push
+fail. Before pushing, run `bash tools/clean_mac_metadata.sh`. Working from the internal disk
+avoids this altogether.
+
+**License:** not yet chosen. A license should be added before the repository is made public
+(for code written at NASA GISS, check NASA's software-release process first).
 
 ## How to reproduce everything
 

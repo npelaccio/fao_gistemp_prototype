@@ -4,3 +4,18 @@ outputs/
 .DS_Store
 __pycache__/
 cache/
+
+# input data never goes into the repository (large, or under their own terms of use)
+*.250
+*.npy
+*.nc
+*.nc.gz
+*.tif
+*.shp
+*.shx
+*.dbf
+*.prj
+*.cpg
+*.sbn
+*.sbx
+*.log
