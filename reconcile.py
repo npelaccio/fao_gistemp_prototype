@@ -3,7 +3,7 @@
 reconcile.py: quantify each change from the current GISS method to the prototype.
 
 Runs (or re-uses) these configurations of gistemp_to_gaul.py on the GISS 0.5-degree
-binary (paths from config_paths.json):
+binary (settings and paths from config_master.json):
 
   A         GISS setup: giss_binary + giss_mask (GAUL 2015) + full_cell + legacy_giss
             + period_rules giss. Must reproduce GISS_OUTPUT (tolerance 0.0015, identical
@@ -26,8 +26,8 @@ Usage
   python reconcile.py                 # re-uses earlier runs whose configuration is unchanged
   python reconcile.py --force         # re-run every configuration
   python reconcile.py --with-2deg     # also run C_2deg
-  python reconcile.py --write-configs configs   # write A/B/C/... as JSON for
-                                      # python gistemp_to_gaul.py --config configs/C.json
+  (the same runs as JSON files for gistemp_to_gaul.py --config: python configure.py
+   writes them to configs/A.json, configs/C.json, ...)
 """
 from __future__ import annotations
 
@@ -58,24 +58,12 @@ MONTHS = g.MONTH_NAMES
 # -----------------------------------------------------------------------------
 # Configurations
 # -----------------------------------------------------------------------------
-def configurations(P: dict, reports: Path, out_dir: Path, cache: Path) -> dict:
-    base = dict(gistemp_format="giss_binary", gistemp_file=P["BINARY"], period_rules="giss",
-                output_start_year=1880, make_maps=False, data_dir=str(cache), out_dir=str(out_dir),
-                levels=["admin0"], write_giss_csv=True)
-    cw15 = dict(crosswalk_csv=str(reports / "crosswalk_gaul2015_gaul2024_faostat.csv"),
-                crosswalk_key="gaul2015_code")
-    cw24 = dict(crosswalk_csv=str(reports / "crosswalk_gaul2024_units.csv"),
-                crosswalk_key="gaul2024_gaul0_code")
-    A = dict(base, boundary_source="giss_mask", giss_mask_file=P["MASK"],
-             giss_mask_names_csv=P["GAUL2015_NAMES"], border_rule="full_cell",
-             lat_weights="legacy_giss", giss_csv_key="gaul2015", giss_csv_placeholders=[0, 32],
-             run_label="A_giss_setup", **cw15)
-    B = dict(base, boundary_source="shapefile", boundaries=P["GAUL2024_SHP"], border_rule="full_cell",
-             lat_weights="legacy_giss", giss_csv_key="faostat", run_label="B_gaul2024_fullcell", **cw24)
-    C = dict(B, border_rule="area_fraction", lat_weights="exact_area", run_label="C_prototype")
-    CL = dict(C, lat_weights="legacy_giss", run_label="C_legacy_weights")
-    C2 = dict(C, gistemp_format="netcdf", gistemp_file=P["NETCDF_2DEG"], run_label="C_2deg_netcdf")
-    return {"A": A, "B": B, "C": C, "C_legacy": CL, "C_2deg": C2}
+def configurations(master_path: Path) -> dict:
+    """{name: settings} of the reconciliation runs, from config_master.json ('common' merged with
+    each run's settings, path placeholders resolved), as configure.py writes them."""
+    import configure
+    return {name: settings for name, (_, settings)
+            in configure.run_settings(configure.load_master(master_path), "reconciliation_runs").items()}
 
 
 def run_config(name: str, values: dict, force: bool) -> tuple[Path, dict]:
@@ -281,28 +269,19 @@ def md_table(df: pd.DataFrame, cols, fmt=None) -> list[str]:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--paths", default=str(HERE / "config_paths.json"))
+    ap.add_argument("--master", default=str(HERE / "config_master.json"),
+                    help="master configuration (runs A, B, C, C_legacy, C_2deg and the input paths)")
     ap.add_argument("--force", action="store_true", help="re-run every configuration")
     ap.add_argument("--with-2deg", action="store_true", help="also run C on the 2-degree netCDF")
     ap.add_argument("--first-year", type=int, default=1961)
     ap.add_argument("--last-year", type=int, default=2025)
     ap.add_argument("--reports", default=str(HERE / "reports"))
-    ap.add_argument("--out-dir", default=str(HERE / "outputs" / "reconcile"))
-    ap.add_argument("--write-configs", metavar="DIR",
-                    help="only write the configurations as JSON files (for gistemp_to_gaul.py --config)")
     a = ap.parse_args(argv)
-    P = json.loads(Path(a.paths).read_text())
+    import configure
+    P = configure.load_master(Path(a.master))["paths"]
     reports = Path(a.reports)
     reports.mkdir(parents=True, exist_ok=True)
-    confs = configurations(P, reports, Path(a.out_dir), HERE / "cache")
-    if a.write_configs:
-        d = Path(a.write_configs)
-        d.mkdir(parents=True, exist_ok=True)
-        for name, values in confs.items():
-            cfg = g.load_config(None, values)        # validates
-            (d / f"{name}.json").write_text(json.dumps(values, indent=2))
-            print(f"wrote {d / (name + '.json')} (run label {cfg.run_label})")
-        return 0
+    confs = configurations(Path(a.master))
     names = ["A", "B", "C", "C_legacy"] + (["C_2deg"] if a.with_2deg else [])
 
     runs, timing = {}, {}

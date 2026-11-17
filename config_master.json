@@ -1,0 +1,197 @@
+{
+  "_about": [
+    "Master configuration: the one file to edit. Run `python configure.py` afterwards; it rewrites",
+    "every run configuration (pipeline/configs/*.json, configs/*.json) and config_paths.json from",
+    "this file and checks each one. `python configure.py --check` reports config files or outputs",
+    "that are out of date. Keys starting with '_' are notes and are ignored.",
+    "Order of precedence for a run: built-in defaults < 'common' < the run's own 'settings'.",
+    "Text like {BINARY} is replaced by the path of that name in 'paths'.",
+    "Every setting is explained in pipeline/README.md (Configuration settings)."
+  ],
+
+  "paths": {
+    "ROOT": "/Volumes/Crucial X10/FAO",
+    "GISS_DIR": "/Volumes/Crucial X10/FAO/fao_giss_v4",
+    "BINARY": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/out_data_ghcnv4_ersstv5.250",
+    "MASK": "/Volumes/Crucial X10/FAO/fao_giss_v4/work/grid_data.npy",
+    "GISS_OUTPUT": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/data",
+    "GISS_OUTPUT_ZIP": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/faostat_data_2025.zip",
+    "PREVIOUS_RUN": "/Volumes/Crucial X10/FAO/fao_giss_v4/output/faostat_data_2024.zip",
+    "MAPPING": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/mapping.csv",
+    "GAUL2015_NAMES": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/g2015_2014_0.csv",
+    "GAUL2015_SHP": "/Volumes/Crucial X10/FAO/fao_giss_v4/input/g2015_2014_0.shp",
+    "GAUL2024_SHP": "/Volumes/Crucial X10/FAO/gistemp_gaul/data/GAUL_2024_L1.shp",
+    "NETCDF_2DEG": "/Volumes/Crucial X10/FAO/gistemp_gaul/data/gistemp250_GHCNv4.nc",
+    "OUR_PACKAGE": "/Volumes/Crucial X10/FAO/gistemp_gaul",
+    "REPRO_SCRIPT": "/Volumes/Crucial X10/FAO/reproduce_giss_fao.py",
+    "PROJECT_DIR": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype"
+  },
+
+  "common": {
+    "_note": "Applied to every run below.",
+    "gistemp_format": "giss_binary",
+    "gistemp_file": "{BINARY}",
+    "levels": ["admin0"],
+    "period_rules": "giss",
+    "min_valid_coverage": 0.0,
+    "coverage_tier_full": 0.8,
+    "coverage_tier_moderate": 0.5,
+    "write_giss_csv": true,
+    "qc_range_method": "detrended_outlier",
+    "qc_range_window_years": 31,
+    "qc_range_z": 4.0,
+    "qc_range_min_years": 30,
+    "qc_range_from_year": null,
+    "qc_neighbor_check": false,
+    "qc_neighbor_distance_km": 250.0,
+    "qc_neighbor_threshold_mode": "difference_std",
+    "qc_neighbor_k": 8.0,
+    "qc_flagged_cell_share": 0.1,
+    "qc_low_coverage_warn": 0.8,
+    "qc_revision_threshold_c": 0.1,
+    "revision_previous": null
+  },
+
+  "pipeline_runs": {
+    "_note": "Run from inside pipeline/: python gistemp_to_gaul.py --config configs/<name>.json. Relative paths are relative to pipeline/.",
+    "prototype": {
+      "file": "pipeline/configs/prototype.json",
+      "settings": {
+        "run_label": "prototype",
+        "boundary_source": "shapefile",
+        "boundaries": "{GAUL2024_SHP}",
+        "border_rule": "area_fraction",
+        "lat_weights": "exact_area",
+        "crosswalk_csv": "crosswalk/crosswalk_gaul2024_units.csv",
+        "crosswalk_key": "gaul2024_gaul0_code",
+        "giss_csv_key": "faostat",
+        "output_start_year": 1961,
+        "make_maps": true,
+        "data_dir": "cache",
+        "out_dir": "outputs"
+      }
+    },
+    "giss_setup": {
+      "file": "pipeline/configs/giss_setup.json",
+      "settings": {
+        "run_label": "giss_setup",
+        "boundary_source": "giss_mask",
+        "giss_mask_file": "{MASK}",
+        "giss_mask_names_csv": "{GAUL2015_NAMES}",
+        "border_rule": "full_cell",
+        "lat_weights": "legacy_giss",
+        "crosswalk_csv": "crosswalk/crosswalk_gaul2015_gaul2024_faostat.csv",
+        "crosswalk_key": "gaul2015_code",
+        "giss_csv_key": "gaul2015",
+        "giss_csv_placeholders": [0, 32],
+        "output_start_year": 1880,
+        "make_maps": true,
+        "data_dir": "cache",
+        "out_dir": "outputs"
+      }
+    }
+  },
+
+  "reconciliation_runs": {
+    "_note": "Used by reconcile.py (A must reproduce the GISS delivery). Each differs from the previous one in one respect.",
+    "A": {
+      "file": "configs/A.json",
+      "settings": {
+        "run_label": "A_giss_setup",
+        "boundary_source": "giss_mask",
+        "giss_mask_file": "{MASK}",
+        "giss_mask_names_csv": "{GAUL2015_NAMES}",
+        "border_rule": "full_cell",
+        "lat_weights": "legacy_giss",
+        "crosswalk_csv": "{PROJECT_DIR}/reports/crosswalk_gaul2015_gaul2024_faostat.csv",
+        "crosswalk_key": "gaul2015_code",
+        "giss_csv_key": "gaul2015",
+        "giss_csv_placeholders": [0, 32],
+        "output_start_year": 1880,
+        "make_maps": false,
+        "data_dir": "{PROJECT_DIR}/cache",
+        "out_dir": "{PROJECT_DIR}/outputs/reconcile"
+      }
+    },
+    "B": {
+      "file": "configs/B.json",
+      "settings": {
+        "run_label": "B_gaul2024_fullcell",
+        "boundary_source": "shapefile",
+        "boundaries": "{GAUL2024_SHP}",
+        "border_rule": "full_cell",
+        "lat_weights": "legacy_giss",
+        "crosswalk_csv": "{PROJECT_DIR}/reports/crosswalk_gaul2024_units.csv",
+        "crosswalk_key": "gaul2024_gaul0_code",
+        "giss_csv_key": "faostat",
+        "output_start_year": 1880,
+        "make_maps": false,
+        "data_dir": "{PROJECT_DIR}/cache",
+        "out_dir": "{PROJECT_DIR}/outputs/reconcile"
+      }
+    },
+    "C": {
+      "file": "configs/C.json",
+      "settings": {
+        "run_label": "C_prototype",
+        "boundary_source": "shapefile",
+        "boundaries": "{GAUL2024_SHP}",
+        "border_rule": "area_fraction",
+        "lat_weights": "exact_area",
+        "crosswalk_csv": "{PROJECT_DIR}/reports/crosswalk_gaul2024_units.csv",
+        "crosswalk_key": "gaul2024_gaul0_code",
+        "giss_csv_key": "faostat",
+        "output_start_year": 1880,
+        "make_maps": false,
+        "data_dir": "{PROJECT_DIR}/cache",
+        "out_dir": "{PROJECT_DIR}/outputs/reconcile"
+      }
+    },
+    "C_legacy": {
+      "file": "configs/C_legacy.json",
+      "settings": {
+        "run_label": "C_legacy_weights",
+        "boundary_source": "shapefile",
+        "boundaries": "{GAUL2024_SHP}",
+        "border_rule": "area_fraction",
+        "lat_weights": "legacy_giss",
+        "crosswalk_csv": "{PROJECT_DIR}/reports/crosswalk_gaul2024_units.csv",
+        "crosswalk_key": "gaul2024_gaul0_code",
+        "giss_csv_key": "faostat",
+        "output_start_year": 1880,
+        "make_maps": false,
+        "data_dir": "{PROJECT_DIR}/cache",
+        "out_dir": "{PROJECT_DIR}/outputs/reconcile"
+      }
+    },
+    "C_2deg": {
+      "file": "configs/C_2deg.json",
+      "settings": {
+        "run_label": "C_2deg_netcdf",
+        "gistemp_format": "netcdf",
+        "gistemp_file": "{NETCDF_2DEG}",
+        "boundary_source": "shapefile",
+        "boundaries": "{GAUL2024_SHP}",
+        "border_rule": "area_fraction",
+        "lat_weights": "exact_area",
+        "crosswalk_csv": "{PROJECT_DIR}/reports/crosswalk_gaul2024_units.csv",
+        "crosswalk_key": "gaul2024_gaul0_code",
+        "giss_csv_key": "faostat",
+        "output_start_year": 1880,
+        "make_maps": false,
+        "data_dir": "{PROJECT_DIR}/cache",
+        "out_dir": "{PROJECT_DIR}/outputs/reconcile"
+      }
+    }
+  },
+
+  "crosswalk": {
+    "_note": "Settings of crosswalk.py (input paths come from 'paths').",
+    "crosswalk_res_deg": 0.1,
+    "crosswalk_subsample": 4,
+    "crosswalk_overlap_method": "sample_labels",
+    "crosswalk_small_unit_km2": 100.0,
+    "one_to_one_share": 0.9,
+    "name_similar_ratio": 0.8
+  }
+}

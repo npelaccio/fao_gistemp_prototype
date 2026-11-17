@@ -34,7 +34,8 @@ Outputs (in reports/ by default)
   crosswalk_review.md                       questions for FAO
 
 Usage
-  python crosswalk.py                       # paths from config_paths.json
+  python crosswalk.py                       # settings from config_master.json ("crosswalk");
+                                            # input paths from config_paths.json (written by configure.py)
   python crosswalk.py --set crosswalk_res_deg=0.05 --set crosswalk_subsample=4
 """
 from __future__ import annotations
@@ -95,7 +96,14 @@ class CrosswalkConfig:
 
 
 def load_cfg(path: str | None, sets: list[str]) -> CrosswalkConfig:
-    vals = json.loads(Path(path).read_text()) if path else {}
+    """Settings: defaults < 'crosswalk' section of config_master.json < --config file < --set."""
+    vals = {}
+    master = HERE / "config_master.json"
+    if master.exists():
+        vals.update({k: v for k, v in json.loads(master.read_text()).get("crosswalk", {}).items()
+                     if not k.startswith("_")})
+    if path:
+        vals.update(json.loads(Path(path).read_text()))
     for s in sets:
         k, _, v = s.partition("=")
         try:

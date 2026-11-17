@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.0 (November 2026)
+
+### Changed
+- **Range check detrended** (`qc_range_method = detrended_outlier`, default). For each cell (and
+  country) and calendar month the slow climate signal is removed first: the expected value is the
+  mean of the same month over the surrounding 31 years (`qc_range_window_years`), leaving out the
+  value itself. A value is flagged when its departure is more than 4 standard deviations
+  (`qc_range_z`) from the cell's other departures. The check now finds values that are unusual for
+  their time instead of the warming itself: flags are spread evenly over the record, and in a test
+  with 3,000 planted errors it caught 61% (the v0.4 record rule 47%). The record rule remains
+  available as `qc_range_method = record`.
+- `qc_cell_range_flags.csv` columns for the default method: `expected`, `departure_c`,
+  `direction` (above_expected / below_expected), `z_score`.
+- QC report section 4 is called "Unusual values (range check)".
+- Run log: the QC line names the neighbour check only when it runs.
+
+### Added
+- `config_master.json` and `configure.py` (project folder): one file holds the input paths and
+  every run's settings; `configure.py` writes all configuration files from it and checks them;
+  `configure.py --check` lists configuration files and outputs that are out of date (outputs made
+  by another version of the pipeline script). `reconcile.py` and `crosswalk.py` read the master;
+  `reconcile.py --write-configs` is replaced by `configure.py`.
+- Configuration files may contain notes in keys starting with `_`; they are ignored.
+
+### Fixed
+- Outputs and reports were stamped with older script versions (0.2.0 / 0.3.0) because the script
+  was edited after they were made. All outputs were re-made with 0.5.0, and `configure.py --check`
+  now catches this.
+
 ## 0.4.0 (November 2026)
 
 ### Changed

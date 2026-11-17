@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
@@ -193,8 +193,17 @@ class Config:
 
     # --- Quality control thresholds ---------------------------------------------
     qc_abs_plausible_c: float = 20.0     # |anomaly| above this is implausible
-    # Range check: a value is flagged when it beats every other year of the same cell (or
-    # country) and calendar month by more than a margin.
+    # Range check: flags values far outside what is normal for that cell (or country) and
+    # calendar month.
+    qc_range_method: str = "detrended_outlier"  # "detrended_outlier": remove the slow climate
+                                         # signal (running mean of the same calendar month over
+                                         # qc_range_window_years, without the value itself), then
+                                         # flag a departure more than qc_range_z standard
+                                         # deviations from the cell's other departures;
+                                         # "record": flag a record high / low that beats the
+                                         # runner-up by a margin (v0.3-v0.4; not detrended)
+    qc_range_window_years: int = 31      # running-mean window (centred; shorter at the ends)
+    qc_range_z: float = 4.0              # threshold in standard deviations (detrended_outlier)
     qc_range_margin_mode: str = "scaled_std"  # "scaled_std": margin = qc_range_margin_k x the
                                          # standard deviation of that cell and calendar month;
                                          # "fixed": qc_range_margin_c everywhere (v0.1-v0.2)
@@ -252,6 +261,7 @@ def load_config(path: str | None, overrides: dict) -> Config:
         with open(path, encoding="utf-8") as f:
             values.update(json.load(f))
     values.update({k: v for k, v in overrides.items() if v is not None})
+    values = {k: v for k, v in values.items() if not k.startswith("_")}   # "_" keys are notes
     known = {f.name for f in fields(Config)}
     unknown = set(values) - known
     if unknown:
@@ -316,6 +326,7 @@ def validate_config(cfg: Config) -> None:
                "giss_csv_key": ("faostat", "gaul2024", "gaul2015"),
                "qc_neighbor_threshold_mode": ("fixed", "difference_std", "anomaly_std"),
                "qc_range_margin_mode": ("fixed", "scaled_std"),
+               "qc_range_method": ("detrended_outlier", "record"),
                "gistemp_format": ("auto", "netcdf", "giss_binary"),
                "qc_cell_scope": ("auto", "target", "all"),
                "weights_algorithm": ("scanline", "point_in_polygon")}
@@ -326,6 +337,8 @@ def validate_config(cfg: Config) -> None:
         raise ValueError("gistemp_format giss_binary needs gistemp_file (path of the binary)")
     if cfg.chunk_months < 1:
         raise ValueError("chunk_months must be >= 1")
+    if cfg.qc_range_window_years < 3 or cfg.qc_range_z <= 0:
+        raise ValueError("qc_range_window_years must be >= 3 and qc_range_z > 0")
     if not 0 <= cfg.coverage_tier_moderate <= cfg.coverage_tier_full <= 1:
         raise ValueError("need 0 <= coverage_tier_moderate <= coverage_tier_full <= 1")
     if cfg.boundary_source == "giss_mask":
@@ -1729,13 +1742,94 @@ def range_margin(d: np.ndarray, cfg: Config, axis: int = 0):
         return cfg.qc_range_margin_k * np.nanstd(d, axis=axis, ddof=1)
 
 
+def detrended_departures(Y: np.ndarray, window: int) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Along axis 0 (years): expected value = mean of the other years within a centred window of
+    `window` years (shorter at the ends of the record; the value itself is left out), and the
+    departure = value - expected. Removes the slow climate signal (warming) so that what is
+    left is year-to-year variability plus any error. Any trailing shape is allowed.
+    """
+    h = window // 2
+    ok = ~np.isnan(Y)
+    Y0 = np.where(ok, Y, 0.0).astype(np.float64)
+    zeros = np.zeros((1,) + Y.shape[1:])
+    cs = np.concatenate([zeros, np.cumsum(Y0, axis=0)])
+    cn = np.concatenate([zeros, np.cumsum(ok, axis=0)])
+    n_y = Y.shape[0]
+    lo = np.clip(np.arange(n_y) - h, 0, n_y)
+    hi = np.clip(np.arange(n_y) + h + 1, 0, n_y)
+    tot = cs[hi] - cs[lo] - Y0
+    cnt = cn[hi] - cn[lo] - ok
+    with np.errstate(invalid="ignore", divide="ignore"):
+        expected = np.where(cnt > 0, tot / cnt, np.nan)
+    return expected, Y - expected
+
+
+def loo_zscore(R: np.ndarray, min_n: int) -> np.ndarray:
+    """|R - mean of the other values| / std of the other values, along axis 0; NaN where R is
+    NaN or fewer than min_n other values exist (leave-one-out: a value cannot hide itself)."""
+    ok = ~np.isnan(R)
+    R0 = np.where(ok, R, 0.0)
+    n, s1, s2 = ok.sum(axis=0), R0.sum(axis=0), (R0 ** 2).sum(axis=0)
+    n1 = n - 1
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mu = (s1 - R0) / n1
+        var = (s2 - R0 ** 2 - (s1 - R0) ** 2 / n1) / (n1 - 1)
+        z = np.abs(R - mu) / np.sqrt(np.clip(var, 0, None))
+    return np.where(ok & (n1 >= min_n), z, np.nan)
+
+
 def qc_range_target(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
                     block: int = 20000) -> tuple[pd.DataFrame, np.ndarray]:
     """
-    Range check on the target cells, processed in blocks of cells. For each cell and
-    calendar month a value is flagged when it beats every other year by more than the
-    margin (record high: above_max; record low: below_min). With qc_range_margin_mode
-    "fixed" this equals qc_range_cells. Only values from qc_range_from_year on are flagged.
+    Range check on the target cells, processed in blocks of cells.
+    qc_range_method "detrended_outlier" (default): for each cell and calendar month, the slow
+    climate signal is removed with a leave-one-out running mean over qc_range_window_years, and
+    a value is flagged when its departure is more than qc_range_z standard deviations from the
+    cell's other departures (above_expected / below_expected).
+    qc_range_method "record": see _qc_range_record.
+    Only values from qc_range_from_year on are flagged; the whole record is the reference.
+    """
+    if cfg.qc_range_method == "record":
+        return _qc_range_record(X, grid, target, cfg, block)
+    nt, n = X.shape
+    n_y = nt // 12
+    nlon = len(grid.lon)
+    flags = np.zeros((nt, n), dtype=bool)
+    rows = []
+    for c0 in range(0, n, block):
+        c1 = min(c0 + block, n)
+        d = X[:, c0:c1].reshape(n_y, 12, c1 - c0).astype(np.float64)
+        expected, dep = detrended_departures(d, cfg.qc_range_window_years)
+        z = loo_zscore(dep, cfg.qc_range_min_years)
+        f = np.nan_to_num(z) > cfg.qc_range_z
+        if cfg.qc_range_from_year is not None:
+            f &= ~(grid.years[::12] < cfg.qc_range_from_year)[:, None, None]
+        flags[:, c0:c1] = f.reshape(nt, c1 - c0)
+        yi, mi, ci = np.nonzero(f)
+        if yi.size:
+            cell = target[c0 + ci]
+            rows.append(pd.DataFrame({
+                "year": grid.years[0] + yi, "month": mi + 1,
+                "lat": grid.lat[cell // nlon], "lon": grid.lon[cell % nlon],
+                "value": d[yi, mi, ci].round(3), "expected": expected[yi, mi, ci].round(3),
+                "departure_c": dep[yi, mi, ci].round(3),
+                "direction": np.where(dep[yi, mi, ci] > 0, "above_expected", "below_expected"),
+                "z_score": z[yi, mi, ci].round(2)}))
+    cols = ["year", "month", "lat", "lon", "value", "expected", "departure_c", "direction", "z_score"]
+    if not rows:
+        return pd.DataFrame(columns=cols), flags
+    df = pd.concat(rows, ignore_index=True).sort_values(["year", "month", "lat", "lon"])
+    return df.reset_index(drop=True), flags
+
+
+def _qc_range_record(X: np.ndarray, grid, target: np.ndarray, cfg: Config,
+                     block: int = 20000) -> tuple[pd.DataFrame, np.ndarray]:
+    """
+    qc_range_method "record" (v0.3-v0.4, not detrended): for each cell and calendar month a
+    value is flagged when it beats every other year by more than the margin (record high:
+    above_max; record low: below_min). With qc_range_margin_mode "fixed" this equals
+    qc_range_cells. Only values from qc_range_from_year on are flagged.
     """
     nt, n = X.shape
     n_y = nt // 12
@@ -1818,6 +1912,13 @@ def aggregate_pairs(X: np.ndarray, flags: np.ndarray, pu: np.ndarray, pt: np.nda
 
 def qc_unit_range(p: np.ndarray, cfg: Config, years: np.ndarray | None = None) -> np.ndarray:
     """Range check on unit series (unit, year, period), same rule as the cell check."""
+    if cfg.qc_range_method == "detrended_outlier":
+        d = np.moveaxis(p, 1, 0).astype(np.float64)                 # (year, unit, period)
+        _, dep = detrended_departures(d, cfg.qc_range_window_years)
+        out = np.moveaxis(np.nan_to_num(loo_zscore(dep, cfg.qc_range_min_years)) > cfg.qc_range_z, 0, 1)
+        if cfg.qc_range_from_year is not None and years is not None:
+            out &= (np.asarray(years) >= cfg.qc_range_from_year)[None, :, None]
+        return out
     n_y = p.shape[1]
     n = (~np.isnan(p)).sum(axis=1)
     s = np.sort(p, axis=1)
@@ -2208,6 +2309,13 @@ def make_maps(features, level_units, results, grid, cell_flag_freq, cfg, run_dir
 # =============================================================================
 
 def range_rule_text(cfg: Config) -> str:
+    since = (f"; only values from {cfg.qc_range_from_year} on are flagged"
+             if cfg.qc_range_from_year is not None else "")
+    if cfg.qc_range_method == "detrended_outlier":
+        return (f"after removing the slow climate signal (mean of the same calendar month over the "
+                f"surrounding {cfg.qc_range_window_years} years, without the value itself), a departure "
+                f"more than {cfg.qc_range_z:g} standard deviations from the cell's other departures "
+                f"(>= {cfg.qc_range_min_years} other years){since}")
     m = (f"{cfg.qc_range_margin_k:g} x the standard deviation of that cell and calendar month"
          if cfg.qc_range_margin_mode == "scaled_std" else f"{cfg.qc_range_margin_c} degC")
     since = (f"; only values from {cfg.qc_range_from_year} on are flagged"
@@ -2264,11 +2372,13 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
               f"- Missing monthly values since {d['from_year']} (all units): {d['n_missing_months']} "
               f"of {d['n_possible_months']}",
               f"- Details per unit: `qc_units_{lvl}.csv`", ""]
-    L += ["## 4. Values outside the historically observed range", "",
+    L += ["## 4. Unusual values (range check)", "",
           f"Rule: {range_rule_text(cfg)}. Cell level: **{n_range}** flagged cell-months "
           "(`qc_cell_range_flags.csv`; country level: `OUTSIDE_HIST_RANGE` in the long table). "
-          "Under ongoing warming recent record highs are expected; these are flagged for review, "
-          "not rejected.", "",
+          + ("The warming signal is removed first, so flags point to values that are unusual for "
+             "their time, not to warming itself. " if cfg.qc_range_method == "detrended_outlier" else
+             "Under ongoing warming recent record highs are expected. ")
+          + "Flags are for review; values are not changed.", "",
           "## 5. Disagreement with neighbouring cells", "",
           (f"Rule: {neighbour_rule_text(cfg)}, at least {cfg.qc_neighbor_min_valid} valid neighbours. "
            f"**{n_nb}** flagged cell-months (`qc_cell_neighbour_flags.csv`, map "
@@ -2374,7 +2484,8 @@ def run(cfg: Config) -> Path:
         scope = "all" if cfg.gistemp_format == "netcdf" else "target"
     target = np.arange(n_cells) if scope == "all" else unit_cells
     in_units = np.isin(target, unit_cells)
-    LOG.info("QC: structure, missing data, range, neighbours on %d cells (%s)...", len(target), scope)
+    LOG.info("QC: structure, missing data, range%s on %d cells (%s)...",
+             ", neighbours" if cfg.qc_neighbor_check else "", len(target), scope)
     scan = scan_grid(grid, target, cfg, in_units)
     X, nb_flags, nb_df, miss_df = scan["X"], scan["nb_flags"], scan["nb_df"], scan["missing"]
     s_struct = scan["structure"]
@@ -2382,7 +2493,10 @@ def run(cfg: Config) -> Path:
     range_df, range_flags = qc_range_target(X, grid, target, cfg)
     cell_flags = range_flags | nb_flags
     cell_flags |= np.abs(np.nan_to_num(X)) > cfg.qc_abs_plausible_c
-    LOG.info("  %d range flags, %d neighbour flags", len(range_df), len(nb_df))
+    if cfg.qc_neighbor_check:
+        LOG.info("  %d range flags, %d neighbour flags", len(range_df), len(nb_df))
+    else:
+        LOG.info("  %d range flags (neighbour check off)", len(range_df))
 
     # --- Step 5: aggregate, derive periods, unit-level QC, write outputs -----------
     n_years = len(grid.years) // 12

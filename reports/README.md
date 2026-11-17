@@ -134,7 +134,7 @@ The main output: one row per country x year x period that has a value (rows with
 | `value` | Temperature anomaly relative to 1951-1980, degC, 3 decimals. |
 | `coverage` | Share (0-1) of the country's weight that had data. For seasons and years: mean over their months, a missing month counting 0. |
 | `coverage_tier` | full (coverage >= 0.8), moderate (0.5-0.8), limited (< 0.5). |
-| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period, beating every other year by more than 1.5 x the standard deviation of that country and period. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point. |
+| `qc_flags` | LOW_COVERAGE: coverage < 0.8. OUTSIDE_HIST_RANGE: after removing the warming signal (mean of the same period over the surrounding 31 years), the value departs from what was expected by more than 4 standard deviations of the country's other departures. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point. |
 
 ### `giss_csv/<code>.csv, data.zip`
 
@@ -183,15 +183,16 @@ Per month: n_target_cells (cells in any country), n_valid_target_cells (of those
 
 ### `qc_cell_range_flags.csv`
 
-Each cell-month flagged by the range check.
+Each cell-month flagged by the range check (default method: detrended_outlier).
 
 | Column | Meaning |
 |---|---|
 | `year, month, lat, lon, value` | The flagged value and its cell centre. |
-| `direction` | above_max (record high) or below_min (record low). |
-| `other_values_bound` | The highest (or lowest) value of all OTHER years for that cell and calendar month. |
-| `margin_c` | The margin the record had to beat: 1.5 x the standard deviation of that cell and calendar month (or the fixed 0.5 degC with qc_range_margin_mode = fixed). |
-| `exceedance_c` | How far the flagged value is beyond that bound, degC (always larger than margin_c). |
+| `expected` | What was expected for that cell, calendar month and time: the mean of the same calendar month over the surrounding 31 years (fewer at the start and end of the record), leaving out the value itself. This carries the slow climate signal, including warming. |
+| `departure_c` | value - expected, degC. |
+| `direction` | above_expected (unusually warm for its time) or below_expected (unusually cold). |
+| `z_score` | How unusual the departure is: |departure - mean of the cell's other departures| / their standard deviation. Flagged above 4 (qc_range_z). |
+| `with qc_range_method = record` | The v0.3-v0.4 rule (not detrended) writes instead: direction (above_max / below_min), other_values_bound (highest or lowest value of all other years), margin_c (the margin the record had to beat), exceedance_c (how far beyond that bound). |
 
 ### `qc_cell_neighbour_flags.csv`
 

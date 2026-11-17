@@ -136,7 +136,7 @@ def test_streaming_qc_matches_whole_grid_qc():
     qc_range_target give the same flags as the whole-grid qc_neighbors / qc_range_cells."""
     with tempfile.TemporaryDirectory() as tmp:
         grid = _syn_netcdf_grid(tmp)
-    cfg = g.Config(chunk_months=37, qc_range_margin_mode="fixed", qc_neighbor_check=True,
+    cfg = g.Config(chunk_months=37, qc_range_method="record", qc_range_margin_mode="fixed", qc_neighbor_check=True,
                    qc_neighbor_threshold_mode="fixed", qc_neighbor_distance_km=0)
     rng = np.random.default_rng(3)
     target = np.sort(rng.choice(grid.data[0].size, 4000, replace=False))
@@ -596,8 +596,47 @@ def test_neighbour_distance_steps():
     assert (g.neighbour_index(top, 360, 720, np.array([4]), np.array([4]))[0] == -1).sum() == 3
 
 
+def test_range_detrended_outlier():
+    """Default range check: after removing a strong warming trend with the leave-one-out running
+    mean, planted errors are flagged (early and late, warm and cold) but the warm recent years
+    are not; the record rule without detrending flags the warming instead."""
+    rng = np.random.default_rng(4)
+    ny = 120
+    years = np.repeat(np.arange(1900, 1900 + ny), 12)
+    trend = np.where(np.arange(ny) < 70, 0.0, (np.arange(ny) - 70) * 0.06)      # flat, then +3 degC
+    X = np.zeros((ny * 12, 3), dtype="float32")
+    for c in range(3):
+        X[:, c] = 0.4 * rng.normal(size=ny * 12) + np.repeat(trend, 12)
+    X[(10 * 12) + 6, 0] += 2.5                       # July 1910, warm error
+    X[(115 * 12) + 1, 1] -= 2.5                      # February 2015, cold error
+    grid = type("G", (), {"years": years, "lat": np.full(3, 0.25), "lon": np.array([0.25, 0.75, 1.25])})()
+    target = np.arange(3)
+    df, f = g.qc_range_target(X, grid, target, g.Config())
+    assert f[10 * 12 + 6, 0] and f[115 * 12 + 1, 1]
+    assert f.sum() <= 4, f.sum()                     # nothing else (beyond chance)
+    assert set(df.columns) >= {"expected", "departure_c", "z_score", "direction"}
+    row = df[(df.year == 1910) & (df.month == 7)].iloc[0]
+    assert row.direction == "above_expected" and row.z_score > 4
+    # expected value = mean of the other years of that month within +/- 15 years
+    jul = X[6::12, 0].astype(float)
+    assert abs(row.expected - np.mean(np.delete(jul[0:26], 10))) < 1e-3
+    # without detrending: the v0.1 record rule (fixed 0.5 degC) flags mostly recent warm years,
+    # and the v0.3 record rule (1.5 x std, inflated by the trend) misses both planted errors
+    _, fr = g.qc_range_target(X, grid, target, g.Config(qc_range_method="record", qc_range_margin_mode="fixed"))
+    yrs = years[np.nonzero(fr)[0]]
+    assert (yrs >= 1990).mean() > 0.5
+    _, fs = g.qc_range_target(X, grid, target, g.Config(qc_range_method="record"))
+    assert not fs[10 * 12 + 6, 0] and not fs[115 * 12 + 1, 1]
+    # country series use the same rule
+    p = X.reshape(ny, 12, 3).transpose(2, 0, 1)
+    u = g.qc_unit_range(p, g.Config(), np.arange(1900, 1900 + ny))
+    assert u[0, 10, 6] and u[1, 115, 1]
+    u2 = g.qc_unit_range(p, g.Config(qc_range_from_year=2000), np.arange(1900, 1900 + ny))
+    assert not u2[:, :100].any() and u2[1, 115, 1]
+
+
 def test_range_margin_scaled_and_from_year():
-    """scaled_std margin: the same 0.8 degC record gap is flagged in a stable cell but not in
+    """Record rule (qc_range_method = record), scaled_std margin: the same 0.8 degC record gap is flagged in a stable cell but not in
     a variable one; qc_range_from_year restricts flags to recent years (cells and units)."""
     rng = np.random.default_rng(2)
     ny = 60
@@ -611,18 +650,18 @@ def test_range_margin_scaled_and_from_year():
     years = np.repeat(np.arange(1900, 1900 + ny), 12)
     grid = type("G", (), {"years": years, "lat": np.array([0.25, 0.25]), "lon": np.array([0.25, 0.75])})()
     target = np.array([0, 1])
-    _, ff = g.qc_range_target(X, grid, target, g.Config(qc_range_margin_mode="fixed"))
-    df, fs = g.qc_range_target(X, grid, target, g.Config())
+    _, ff = g.qc_range_target(X, grid, target, g.Config(qc_range_method="record", qc_range_margin_mode="fixed"))
+    df, fs = g.qc_range_target(X, grid, target, g.Config(qc_range_method="record"))
     t = 40 * 12 + 6
     assert ff[t, 0] and ff[t, 1]                          # fixed 0.5: both flagged
     assert fs[t, 0] and not fs[t, 1]                      # 1.5 x std: only the stable cell
     assert "margin_c" in df and (df.margin_c > 0).all()
-    _, fr = g.qc_range_target(X, grid, target, g.Config(qc_range_margin_mode="fixed", qc_range_from_year=1950))
+    _, fr = g.qc_range_target(X, grid, target, g.Config(qc_range_method="record", qc_range_margin_mode="fixed", qc_range_from_year=1950))
     assert not fr[t].any() and not fr[:50 * 12].any() and fr.sum() <= ff.sum()
     p = X.reshape(ny, 12, 2).transpose(2, 0, 1)           # (unit, year, period) analogue
-    u = g.qc_unit_range(p, g.Config(), np.arange(1900, 1900 + ny))
+    u = g.qc_unit_range(p, g.Config(qc_range_method="record"), np.arange(1900, 1900 + ny))
     assert u[0, 40, 6] and not u[1, 40, 6]
-    u2 = g.qc_unit_range(p, g.Config(qc_range_from_year=1950), np.arange(1900, 1900 + ny))
+    u2 = g.qc_unit_range(p, g.Config(qc_range_method="record", qc_range_from_year=1950), np.arange(1900, 1900 + ny))
     assert not u2[:, :50].any()
 
 

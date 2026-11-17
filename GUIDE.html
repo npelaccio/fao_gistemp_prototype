@@ -118,6 +118,7 @@ html { scroll-behavior: smooth; }
   <ol>
     <li><a href="#overview">The project in brief</a></li>
     <li><a href="#folders">The two folders</a></li>
+    <li><a href="#master">The master configuration</a></li>
     <li><a href="#steps">What the pipeline does</a></li>
     <li><a href="#configs">Configurations A, B, C</a></li>
     <li><a href="#binary">The 0.5° temperature file</a></li>
@@ -138,7 +139,7 @@ html { scroll-behavior: smooth; }
 </nav>
 
 <main>
-<p class="eyebrow">FAOSTAT Temperature change on land · v0.4.0</p>
+<p class="eyebrow">FAOSTAT Temperature change on land · v0.5.0</p>
 <h1 id="overview">GISTEMP to GAUL, explained</h1>
 <p class="lede">What was built, why each piece exists, and how to read every number it produces. Written for the people who will run, review and extend the work.</p>
 
@@ -178,6 +179,24 @@ html { scroll-behavior: smooth; }
   </div>
 </div>
 <div class="prose"><p>The crosswalk is the one bridge between them: <code>crosswalk.py</code> writes its tables to <code>reports/</code> and copies the two the pipeline needs into <code>pipeline/crosswalk/</code>.</p></div>
+
+<h2 id="master">The master configuration</h2>
+<div class="prose">
+<p>Every run is described by a configuration file: two in <code>pipeline/configs/</code> (prototype, GISS setup) and five in <code>configs/</code> (reconciliation runs A to C_2deg), plus <code>config_paths.json</code> with the input file locations. Instead of editing those one by one, edit <b><code>config_master.json</code></b> in the project folder and run <code>python configure.py</code>, which rewrites all of them and checks every setting.</p>
+</div>
+<div class="tablewrap"><table>
+<thead><tr><th>Part of the master</th><th>What it holds</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td><code>paths</code></td><td>where the input files are</td><td><code>"BINARY": "/Volumes/…/out_data_ghcnv4_ersstv5.250"</code></td></tr>
+<tr><td><code>common</code></td><td>settings shared by every run (period rules, coverage tiers, all QC settings)</td><td><code>"qc_range_z": 4.0</code>, <code>"qc_neighbor_check": false</code></td></tr>
+<tr><td><code>pipeline_runs</code></td><td>what is particular to <code>prototype</code> and <code>giss_setup</code></td><td><code>"border_rule": "area_fraction"</code></td></tr>
+<tr><td><code>reconciliation_runs</code></td><td>what is particular to A, B, C, C_legacy, C_2deg</td><td><code>"boundary_source": "giss_mask"</code></td></tr>
+<tr><td><code>crosswalk</code></td><td>settings of <code>crosswalk.py</code></td><td><code>"one_to_one_share": 0.9</code></td></tr>
+</tbody></table></div>
+<div class="prose">
+<p>For each run, the pipeline's built-in defaults are overridden by <code>common</code>, then by the run's own settings. <code>{BINARY}</code>, <code>{MASK}</code>, <code>{PROJECT_DIR}</code> and similar are replaced by the paths of those names, so a file location is written once. Change a QC threshold once in <code>common</code> and every run uses it. <code>reconcile.py</code> and <code>crosswalk.py</code> read the master directly. Someone using only the <code>pipeline/</code> folder can still edit its two config files by hand.</p>
+<p><b>Before sending anything to FAO</b>, run <code>python configure.py --check</code>. It changes nothing; it lists config files that no longer match the master and outputs that were made by a different version of the pipeline script (every run records the script's version and fingerprint in <code>provenance.json</code>), and exits with an error if there are any. That is the check that would have caught outputs stamped 0.2.0 and 0.3.0 after the script had moved on.</p>
+</div>
 
 <h2 id="steps">What the pipeline does</h2>
 <ol class="steps">
@@ -328,7 +347,7 @@ html { scroll-behavior: smooth; }
 <tbody>
 <tr><td>Structure</td><td>Is the file what we expect?</td><td>grid size and spacing, months in order, record markers, no value beyond ±20 °C</td><td>qc_report §2</td></tr>
 <tr><td>Missing data</td><td>Did the latest update arrive complete?</td><td>latest month's share of country cells with data is not more than 5 points below the previous 12 months</td><td>qc_missing_by_month.csv</td></tr>
-<tr><td><a href="#range">Range</a></td><td>Is this the most extreme value ever, by a clear margin?</td><td>beats every other year (same cell, same calendar month) by more than 1.5 × that cell's standard deviation</td><td>qc_cell_range_flags.csv</td></tr>
+<tr><td><a href="#range">Range</a></td><td>Is this value unusual for its place, month and time?</td><td>after removing the warming signal, departs from what was expected by more than 4 standard deviations of the cell's other departures</td><td>qc_cell_range_flags.csv</td></tr>
 <tr><td><a href="#neighbour">Neighbour</a> <span class="pill warm">off by default</span></td><td>Does this cell disagree with the cells around it more than it usually does?</td><td>optional (<code>qc_neighbor_check = true</code>): differs from the median of 8 cells about 250 km away by more than 8 × its usual difference for that calendar month</td><td>qc_cell_neighbour_flags.csv</td></tr>
 <tr><td>Propagation</td><td>Does a country value lean on flagged cells?</td><td><code>FLAGGED_CELLS</code> when cells flagged by the range check (or the neighbour check, when on) carry 10% or more of its weight; <code>LOW_COVERAGE</code> below 0.8</td><td>qc_flags column</td></tr>
 <tr><td>Country range</td><td>Is this a country record?</td><td>same rule as the cell range check, on country series</td><td><code>OUTSIDE_HIST_RANGE</code></td></tr>
@@ -338,20 +357,36 @@ html { scroll-behavior: smooth; }
 
 <h3 id="range">The range check</h3>
 <div class="prose">
-<p>For every cell and calendar month (say, the Paris-area cell in August) the check lines up all ~146 years. If the highest value beats the second-highest by more than a margin, it is flagged as a suspicious record high; the same for lows. A value far outside everything else ever measured there might be an error.</p>
-<p><b>What was wrong in v0.2:</b> the margin was a fixed 0.5 °C, and at 0.5° that flagged at least one value in <b>54%</b> of all cell-month series (785,877 flags). That is arithmetic, not errors. In 146 values with a typical spread of 1.5 °C, the largest is expected to beat the second-largest by about 0.5 °C, so half the series cross a fixed 0.5 °C margin by chance. The Paris-area cell flagged 11 of its 24 records, among them August 2003, the European heatwave (5.32 °C against a next-best 4.54 °C).</p>
+<p>The range check looks for values that are wildly out of character for their place and season, the typical signature of a bad station, a transcription error or a processing fault.</p>
+<p><b>The problem with a plain record check:</b> in a warming world, the most extreme values are the recent warm ones and the early cold ones. Earlier versions flagged a value when it beat every other year by a margin, and so mostly flagged warming. In v0.4, record highs in 2001–2025 outnumbered those before 1950 by 8 to 1, and the check caught only 47% of 3,000 test errors planted in the data (44% of the cold ones).</p>
+<p><b>What v0.5 does: remove the warming first.</b> For each cell and calendar month (say the Paris-area cell, every August):</p>
+<ol>
+  <li><b>Expected value</b> for a year: the mean of the same month over the surrounding 31 years (fewer at the start and end of the record), <i>leaving out the year itself</i>. This follows the actual warming curve, flat until about 1970 and then rising, which a straight line would not.</li>
+  <li><b>Departure</b> = value − expected. Warming is now gone; what is left is ordinary year-to-year variability, plus any errors.</li>
+  <li><b>Flag</b> the value if its departure is more than <b>4 standard deviations</b> away from the cell's other departures (again leaving the value itself out, so an error cannot hide by inflating the spread it is measured against).</li>
+</ol>
 </div>
 <div class="note">
-  <h4>What v0.3.0 does</h4>
-  <p><b>The margin scales with each cell's own variability:</b> 1.5 × the standard deviation of that cell and calendar month (<code>qc_range_margin_mode = scaled_std</code>, <code>qc_range_margin_k = 1.5</code>). A cell that swings 2.5 °C from year to year needs a bigger margin than one that swings 1 °C. The same rule applies to country series (<code>OUTSIDE_HIST_RANGE</code>).</p>
-  <p><b>Optionally, only new months are flagged:</b> <code>qc_range_from_year = 2025</code> flags only 2025 values, still judged against the whole record. That is the view a new delivery needs.</p>
-  <p>Prototype run: cell flags <b>785,877 → 22,861</b> (2025 alone: 13,324 → 696); country records <b>1,070 → 42</b>. The table <code>qc_cell_range_flags.csv</code> now shows the margin each record had to beat (<code>margin_c</code>). <code>qc_range_margin_mode = fixed</code> restores the old rule.</p>
+  <h4>Result on the real file (1880–2025, cells in a country)</h4>
+  <p>40,007 flagged cell-months, spread evenly: 14,353 in 1880–1950, 14,258 in 1951–2000, 11,396 in 2001–2025 (with the record rule: 973 record highs before 1950 against 8,223 after 2000). <b>61%</b> of the planted errors caught (59% warm, 63% cold), against 47% before. The same rule marks country values <code>OUTSIDE_HIST_RANGE</code> (113 since 1961). <code>qc_cell_range_flags.csv</code> lists for each flag the expected value, the departure and how many standard deviations it is (<code>z_score</code>).</p>
+  <p>Settings: <code>qc_range_window_years</code> (31), <code>qc_range_z</code> (4), <code>qc_range_from_year</code> (flag only recent years, e.g. the year just delivered). The old record rule is still available as <code>qc_range_method = record</code>.</p>
 </div>
+<div class="prose">
+<p><b>How the options compared</b> on the same file, with the same 3,000 planted errors:</p>
+</div>
+<div class="tablewrap"><table>
+<thead><tr><th>Range check</th><th class="num">Flags</th><th>Spread over time</th><th class="num">Planted errors caught</th></tr></thead>
+<tbody>
+<tr><td>Record rule, not detrended (v0.3–v0.4)</td><td class="num">22,861</td><td>record highs 8× more common after 2000</td><td class="num">47%</td></tr>
+<tr><td>Straight-line detrend + record rule</td><td class="num">31,034</td><td>extra false cold flags 1951–2000 (the line misses the mid-century plateau)</td><td class="num">55%</td></tr>
+<tr><td>31-year running mean + record rule</td><td class="num">34,800</td><td>even</td><td class="num">55%</td></tr>
+<tr><td><b>31-year running mean + 4σ outlier rule (v0.5)</b></td><td class="num"><b>40,007</b></td><td>even</td><td class="num"><b>61%</b></td></tr>
+</tbody></table></div>
 
 <h3 id="neighbour">The neighbour check (optional)</h3>
 <div class="note">
   <h4>Off by default since v0.4.0</h4>
-  <p>The neighbour check is not run unless <code>qc_neighbor_check = true</code>. Its threshold (k = 8) is a judgement call that has not yet been reviewed against a sample of flags, and on this file the check needed re-engineering (below). With it off, a 0.5° run takes about 75 seconds and 3.2 GB instead of about 3 minutes and 5 GB, and <code>FLAGGED_CELLS</code> marks 767 country values since 1961 (1,205 with the check on). The rest of this section describes what the check does when you switch it on.</p>
+  <p>The neighbour check is not run unless <code>qc_neighbor_check = true</code>. Its threshold (k = 8) is a judgement call that has not yet been reviewed against a sample of flags, and on this file the check needed re-engineering (below). With it off, a 0.5° run takes about 75 seconds and 3.2 GB instead of about 3 minutes and 5 GB, and <code>FLAGGED_CELLS</code> then comes from the range check alone (1,241 country values since 1961 with the v0.5 range check). The rest of this section describes what the check does when you switch it on.</p>
 </div>
 <div class="prose">
 <p>Each cell is compared with the median of 8 surrounding cells. Temperature anomalies are smooth over hundreds of kilometres, so a cell far from all its neighbours suggests a bad station or a processing error.</p>
@@ -362,7 +397,7 @@ html { scroll-behavior: smooth; }
   <h4>What the check does when switched on</h4>
   <p><b>Neighbours about 250 km away</b> (<code>qc_neighbor_distance_km = 250</code>), roughly one GISTEMP box and the smoothing radius: 4 rows north and south on the 0.5° grid, and more columns toward the poles (4 at the equator, 9 at 60°N, 13 at 70°N). At this distance only 19% of comparisons are copies.</p>
   <p><b>A threshold based on how much this cell usually disagrees with those neighbours:</b> 8 × the standard deviation of (cell − neighbour median) for that calendar month (<code>qc_neighbor_threshold_mode = difference_std</code>, <code>qc_neighbor_k = 8</code>). The spread is computed from the <i>other</i> years only, so a large error cannot raise its own threshold. Where a cell has fewer than 30 other years, the fixed 2 °C is used.</p>
-  <p>Prototype run with the check on: <b>34,488</b> flags over the whole record (was 22,768), <b>27%</b> north of 60°N (was 51%), 516 in 2025. Country values marked <code>FLAGGED_CELLS</code> since 1961: <b>8,416 → 1,205</b>. The factor 8 was chosen to keep the volume of flags similar to before; at k = 6 there would be 86,580, at k = 10, 22,145. <code>qc_neighbor_distance_km = 0</code> with <code>qc_neighbor_threshold_mode = fixed</code> restores the old rule.</p>
+  <p>Prototype run with the check on: <b>34,488</b> flags over the whole record (was 22,768), <b>27%</b> north of 60°N (was 51%), 516 in 2025. (These counts were measured with the v0.4 range check.) The factor 8 was chosen to keep the volume of flags similar to before; at k = 6 there would be 86,580, at k = 10, 22,145. <code>qc_neighbor_distance_km = 0</code> with <code>qc_neighbor_threshold_mode = fixed</code> restores the old rule.</p>
 </div>
 
 <h3 id="revisions">The revision check</h3>
@@ -506,7 +541,7 @@ html { scroll-behavior: smooth; }
 <tr><th scope="row"><code>value</code></th><td>Temperature anomaly relative to 1951-1980, degC, 3 decimals.</td></tr>
 <tr><th scope="row"><code>coverage</code></th><td>Share (0-1) of the country&#x27;s weight that had data. For seasons and years: mean over their months, a missing month counting 0.</td></tr>
 <tr><th scope="row"><code>coverage_tier</code></th><td>full (coverage &gt;= 0.8), moderate (0.5-0.8), limited (&lt; 0.5).</td></tr>
-<tr><th scope="row"><code>qc_flags</code></th><td>LOW_COVERAGE: coverage &lt; 0.8. OUTSIDE_HIST_RANGE: a record high or low for this country and period, beating every other year by more than 1.5 x the standard deviation of that country and period. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point.</td></tr>
+<tr><th scope="row"><code>qc_flags</code></th><td>LOW_COVERAGE: coverage &lt; 0.8. OUTSIDE_HIST_RANGE: after removing the warming signal (mean of the same period over the surrounding 31 years), the value departs from what was expected by more than 4 standard deviations of the country&#x27;s other departures. FLAGGED_CELLS: at least 10% of the weight comes from cells flagged by the cell checks (range, implausible magnitude, and the neighbour check when it is switched on). SUBGRID_UNIT: country too small to contain a sample point.</td></tr>
 </tbody></table></div>
 </div>
 <div class="gfile"><h4><code>giss_csv/&lt;code&gt;.csv, data.zip</code></h4><p>The GISS delivery format: YEAR, JAN..DEC, D-J-F, M-A-M, J-J-A, S-O-N, metANN; 9999.0 = missing; one file per country, named by FAOSTAT code (prototype) or GAUL 2015 code (GISS setup); countries without a FAOSTAT code are named gaul0_code_&lt;GAUL 2024 code&gt;.csv.</p>
@@ -541,13 +576,14 @@ html { scroll-behavior: smooth; }
 </div>
 <div class="gfile"><h4><code>qc_missing_by_month.csv</code></h4><p>Per month: n_target_cells (cells in any country), n_valid_target_cells (of those, with data), n_valid_all_cells (whole grid), share_valid_target.</p>
 </div>
-<div class="gfile"><h4><code>qc_cell_range_flags.csv</code></h4><p>Each cell-month flagged by the range check.</p>
+<div class="gfile"><h4><code>qc_cell_range_flags.csv</code></h4><p>Each cell-month flagged by the range check (default method: detrended_outlier).</p>
 <div class="tablewrap"><table class="gloss"><tbody>
 <tr><th scope="row"><code>year, month, lat, lon, value</code></th><td>The flagged value and its cell centre.</td></tr>
-<tr><th scope="row"><code>direction</code></th><td>above_max (record high) or below_min (record low).</td></tr>
-<tr><th scope="row"><code>other_values_bound</code></th><td>The highest (or lowest) value of all OTHER years for that cell and calendar month.</td></tr>
-<tr><th scope="row"><code>margin_c</code></th><td>The margin the record had to beat: 1.5 x the standard deviation of that cell and calendar month (or the fixed 0.5 degC with qc_range_margin_mode = fixed).</td></tr>
-<tr><th scope="row"><code>exceedance_c</code></th><td>How far the flagged value is beyond that bound, degC (always larger than margin_c).</td></tr>
+<tr><th scope="row"><code>expected</code></th><td>What was expected for that cell, calendar month and time: the mean of the same calendar month over the surrounding 31 years (fewer at the start and end of the record), leaving out the value itself. This carries the slow climate signal, including warming.</td></tr>
+<tr><th scope="row"><code>departure_c</code></th><td>value - expected, degC.</td></tr>
+<tr><th scope="row"><code>direction</code></th><td>above_expected (unusually warm for its time) or below_expected (unusually cold).</td></tr>
+<tr><th scope="row"><code>z_score</code></th><td>How unusual the departure is: |departure - mean of the cell&#x27;s other departures| / their standard deviation. Flagged above 4 (qc_range_z).</td></tr>
+<tr><th scope="row"><code>with qc_range_method = record</code></th><td>The v0.3-v0.4 rule (not detrended) writes instead: direction (above_max / below_min), other_values_bound (highest or lowest value of all other years), margin_c (the margin the record had to beat), exceedance_c (how far beyond that bound).</td></tr>
 </tbody></table></div>
 </div>
 <div class="gfile"><h4><code>qc_cell_neighbour_flags.csv</code></h4><p>Each cell-month flagged by the neighbour check. The check is optional and off by default (qc_neighbor_check = false), so this file has only a header unless it is switched on.</p>
@@ -576,7 +612,7 @@ html { scroll-behavior: smooth; }
 <h3>For GISS</h3>
 <ul>
   <li>Confirm that the 0.5° file copies box values (the blockiness); if the box layout is known, the neighbour check could use it directly.</li>
-  <li>Review the range-check threshold (1.5 × std) after looking at a sample of the flags.</li>
+  <li>Review the range check (31-year window, 4 standard deviations) after looking at a sample of the flags.</li>
   <li>Decide whether to switch the neighbour check on (<code>qc_neighbor_check</code>), after reviewing a sample of its flags at k = 8.</li>
   <li>Decide whether operational QC reports should show only the newly delivered year (<code>qc_range_from_year</code>).</li>
 </ul>

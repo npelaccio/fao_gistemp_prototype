@@ -86,6 +86,54 @@ def test_crosswalk_spot_checks():
 
 
 # =============================================================================
+# Master configuration
+# =============================================================================
+
+def test_master_config_writes_valid_configs():
+    """configure.py: common < run settings, {PATH} placeholders resolved, every file valid,
+    '_' notes ignored by the pipeline, reconcile.py uses the same runs."""
+    import json
+    import configure
+    import reconcile
+    master = configure.load_master()
+    files = configure.expected_files(master)
+    for name in ("pipeline/configs/prototype.json", "pipeline/configs/giss_setup.json",
+                 "configs/A.json", "configs/B.json", "configs/C.json", "configs/C_legacy.json",
+                 "configs/C_2deg.json", "config_paths.json"):
+        assert name in files, name
+    proto = files["pipeline/configs/prototype.json"]
+    assert proto["gistemp_file"] == master["paths"]["BINARY"]               # placeholder resolved
+    assert proto["qc_range_method"] == master["common"]["qc_range_method"]  # from common
+    assert files["configs/C_2deg.json"]["gistemp_format"] == "netcdf"       # run overrides common
+    assert not any("{" in str(v) for d in files.values() for v in d.values())
+    with tempfile.TemporaryDirectory() as tmp:                              # '_' keys are notes
+        q = Path(tmp) / "c.json"
+        q.write_text(json.dumps(files["configs/A.json"]))
+        cfg = g.load_config(str(q), {})
+        assert cfg.boundary_source == "giss_mask" and cfg.qc_neighbor_check is False
+    rec = reconcile.configurations(configure.MASTER)
+    assert set(rec) == {"A", "B", "C", "C_legacy", "C_2deg"}
+    assert {k: v for k, v in files["configs/A.json"].items() if not k.startswith("_")} == rec["A"]
+
+
+def test_master_config_change_propagates():
+    """A change in 'common' reaches every run; a bad value is refused."""
+    import copy
+    import configure
+    m = copy.deepcopy(configure.load_master())
+    m["common"]["qc_range_z"] = 5.0
+    files = configure.expected_files(m)
+    runs = [d for f, d in files.items() if f.endswith(".json") and "configs/" in f]
+    assert len(runs) == 7 and all(d["qc_range_z"] == 5.0 for d in runs)
+    m["common"]["qc_range_method"] = "nonsense"
+    try:
+        configure.expected_files(m)
+    except ValueError:
+        return
+    raise AssertionError("invalid setting accepted")
+
+
+# =============================================================================
 # Runner
 # =============================================================================
 

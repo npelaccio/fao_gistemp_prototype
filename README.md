@@ -1,4 +1,4 @@
-# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.4.0)
+# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.5.0)
 
 Work by NASA GISS / Columbia (CCSR) for GISTEMP and FAO on the FAOSTAT *Temperature change on
 land* domain: an updated, documented, reproducible workflow that turns GISTEMP gridded
@@ -17,16 +17,18 @@ fao_gistemp_prototype/
 ├── pipeline/                  the workflow (see pipeline/README.md)
 │   ├── gistemp_to_gaul.py
 │   ├── reproduce_giss_fao.py
-│   ├── configs/prototype.json, configs/giss_setup.json
+│   ├── configs/prototype.json, configs/giss_setup.json   (written by configure.py)
 │   ├── crosswalk/             FAOSTAT code tables (copied here by crosswalk.py)
 │   └── tests/                 test_synthetic.py, test_pipeline.py
 ├── crosswalk.py               builds the GAUL 2015 -> GAUL 2024 -> FAOSTAT crosswalk
 ├── reconcile.py               runs configurations A, B, C, ... and compares them
 ├── revision_check.py          compares two deliveries (e.g. GISS 2025 vs 2024)
-├── config_paths.json          where the input files are on this machine
-├── configs/                   the reconciliation configurations (A.json, B.json, C.json, ...)
+├── config_master.json         THE file to edit: input paths and every run's settings
+├── configure.py               writes all config files from config_master.json; --check
+├── config_paths.json          input paths (written by configure.py)
+├── configs/                   the reconciliation configurations (written by configure.py)
 ├── reports/                   all results (see reports/README.md for every column)
-├── tests/test_comparison.py   tests of crosswalk.py
+├── tests/test_comparison.py   tests of crosswalk.py and configure.py
 ├── outputs/, cache/           run outputs and caches (not under version control)
 └── GUIDE.html                 plain-language explanation of everything (open in a browser)
 ```
@@ -58,7 +60,8 @@ deliveries moved 25% of all values by more than 0.1 degC.
 
 ```bash
 conda env create -f pipeline/environment.yml && conda activate gistemp-gaul
-# edit config_paths.json once
+# edit config_master.json (paths and settings), then
+python configure.py                  # writes every config file from the master
 
 python crosswalk.py                  # ~1 min; writes reports/crosswalk_* and pipeline/crosswalk/
 python reconcile.py --with-2deg      # ~9 min; runs A, B, C, C_legacy, C_2deg; writes reports/reconciliation_*
@@ -67,11 +70,36 @@ python revision_check.py             # GISS 2025 vs 2024 delivery; writes report
 python pipeline/tests/test_synthetic.py
 python pipeline/tests/test_pipeline.py
 python tests/test_comparison.py
+
+python configure.py --check          # before sharing: configs match the master, outputs are current
 ```
 
 `reconcile.py` stops (exit code 2) if configuration A does not reproduce the GISS delivery.
 It re-uses earlier runs whose settings and script are unchanged (`--force` re-runs all).
-`reconcile.py --write-configs configs` writes the configurations as JSON files.
+
+## The master configuration
+
+`config_master.json` is the one file to edit. It has five parts:
+
+| Part | What it holds |
+|---|---|
+| `paths` | where the input files are (written to `config_paths.json` for the scripts) |
+| `common` | settings shared by every run: period rules, coverage tiers, all QC settings |
+| `pipeline_runs` | the two pipeline configurations (`prototype`, `giss_setup`) and how they differ |
+| `reconciliation_runs` | configurations A, B, C, C_legacy, C_2deg and how they differ |
+| `crosswalk` | the settings of `crosswalk.py` |
+
+For each run the pipeline's built-in defaults are overridden by `common`, then by the run's own
+`settings`; `{BINARY}`, `{MASK}`, `{PROJECT_DIR}` and similar are replaced by the paths of
+those names. `python configure.py` rewrites `config_paths.json`, `pipeline/configs/*.json` and
+`configs/*.json` (and the reference `pipeline/config_default.json`) and checks every setting.
+`reconcile.py` and `crosswalk.py` read the master directly. Change a QC threshold once in
+`common` and every run uses it.
+
+`python configure.py --check` changes nothing. It lists config files that no longer match the
+master and outputs (in `outputs/reconcile/` and `pipeline/outputs/`) that were made by a
+different version of the pipeline script, and exits with code 1 if there are any. Run it before
+anything goes to FAO.
 
 ## The comparison tools
 
