@@ -205,6 +205,36 @@ Each cell-month flagged by the neighbour check. The check is optional and off by
 | `n_valid_neighbours` | How many of the 8 neighbours had data (at least 3 needed). |
 | `threshold_c` | The threshold this value had to exceed: 8 x the standard deviation of the cell's difference from its neighbour median in the same calendar month of all other years; 2.0 where the cell has fewer than 30 other years. |
 
+### `records_admin0.csv`
+
+New records for each country and period, set in the report year (default: the last year with data; records_from_year to start earlier). A record means warmer (or colder) than every earlier year of the same country and period, with at least 30 earlier years; ties do not count.
+
+| Column | Meaning |
+|---|---|
+| `gaul0_code, gaul0_name, iso3_code, faostat_code` | The country (with the GISS mask: gaul2015_code, gaul2015_name); faostat_code blank if none. |
+| `year, period, period_type` | When the record was set: a month (Jan..Dec), a season (DJF, MAM, JJA, SON), the meteorological year (Dec-Nov, metANN) or the calendar year. |
+| `record` | high (warmer than every earlier year of that period) or low (colder than every earlier year). |
+| `value` | The new record, degC (anomaly vs 1951-1980). |
+| `previous_record, previous_record_year` | The record it broke, and the year that record was set. |
+| `margin_c` | By how much the old record was broken, degC. |
+| `n_earlier_years` | Earlier years with a value for that country and period (at least 30 for a record to count). |
+
+### `records_by_year_admin0.csv`
+
+Records set in every year of the record, counted over all countries: shows how often records are broken over time.
+
+| Column | Meaning |
+|---|---|
+| `year` | Every year with data. |
+| `n_units_with_annual_value` | Countries with a meteorological-year value that year. |
+| `annual_record_highs, annual_record_lows` | Countries whose meteorological year (Dec-Nov) set a record high / low. |
+| `monthly_record_highs, monthly_record_lows` | Country-months that set a record high / low (a country can set up to 12 a year). |
+| `units_with_a_monthly_record_high` | Countries with at least one record-high month that year. |
+
+### `map_records_<year>.png`
+
+countries coloured by how many months of that year set a record high (0-12); hatching marks a record-high meteorological year; grey = no value. Drawn only with polygon boundaries.
+
 ### `baseline_statistics_admin0.csv`
 
 Per country and period: baseline (1951-1980), baseline_mean_c and baseline_std_c (sample standard deviation, needs 20 years).

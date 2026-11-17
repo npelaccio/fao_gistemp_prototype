@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
@@ -263,6 +263,12 @@ class Config:
                                          # crosswalk gives one, else <unit key>_<code>),
                                          # "gaul2024" (GAUL 2024 gaul0_code), "gaul2015"
                                          # (GAUL 2015 code, configuration A)
+    records_report: bool = True          # write the new-records report (records_<level>.csv,
+                                         # records_by_year_<level>.csv, map_records_<year>.png)
+    records_from_year: int | None = None # report records set from this year on; None = the last
+                                         # year with data
+    records_min_years: int = 30          # a record needs at least this many earlier years
+    records_lows: bool = True            # also report record lows
     giss_csv_placeholders: list = field(default_factory=list)  # codes written as all-missing
                                          # files when absent (GISS writes 0.csv and 32.csv)
 
@@ -2518,12 +2524,129 @@ def neighbour_rule_text(cfg: Config) -> str:
     return f"more than {thr} from the median of {where}"
 
 
+def find_records(p_val: np.ndarray, cfg: Config) -> dict:
+    """
+    New records in unit series (unit, year, period): a value is a record high when it is higher
+    than every earlier year of the same unit and period (record low: lower), with at least
+    cfg.records_min_years earlier years with a value. Ties are not records. Returns boolean
+    arrays high / low and, for every value, the previous record and the number of earlier years.
+    """
+    valid = ~np.isnan(p_val)
+    n_prev = np.cumsum(valid, axis=1) - valid
+    hi_run = np.fmax.accumulate(np.where(valid, p_val, -np.inf), axis=1)
+    lo_run = np.fmin.accumulate(np.where(valid, p_val, np.inf), axis=1)
+    first = lambda fill: np.full(p_val[:, :1].shape, fill)
+    prev_hi = np.concatenate([first(-np.inf), hi_run[:, :-1]], axis=1)
+    prev_lo = np.concatenate([first(np.inf), lo_run[:, :-1]], axis=1)
+    ok = valid & (n_prev >= cfg.records_min_years)
+    with np.errstate(invalid="ignore"):
+        high = ok & (p_val > prev_hi)
+        low = ok & (p_val < prev_lo) if cfg.records_lows else np.zeros_like(ok)
+    return {"high": high, "low": low, "prev_high": prev_hi, "prev_low": prev_lo, "n_prev": n_prev}
+
+
+def records_tables(units: pd.DataFrame, key: str, p_val: np.ndarray, years: np.ndarray,
+                   cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame, int]:
+    """
+    (records set from the report year on, records per year over the whole record, report year).
+    The report year is cfg.records_from_year, or else the last year with any value.
+    """
+    r = find_records(p_val, cfg)
+    has = np.flatnonzero(~np.isnan(p_val).all(axis=(0, 2)))
+    y_rep = int(cfg.records_from_year) if cfg.records_from_year is not None else int(years[has[-1]])
+    names = [n for n, _ in PERIODS]
+    types = [t for _, t in PERIODS]
+    level_name = cfg.admin0_name_field if key == cfg.admin0_code_field else cfg.admin1_name_field
+    if "faostat_code" not in units:                     # same columns as the long table
+        units = units.assign(faostat_code=pd.array([pd.NA] * len(units), dtype="Int64"))
+    cols = [c for c in dict.fromkeys([key, level_name, cfg.iso3_field, "faostat_code"]) if c and c in units]
+    rows = []
+    for kind in ("high", "low"):
+        ui, yi, pi = np.nonzero(r[kind] & (years >= y_rep)[None, :, None])
+        for u, y, k in zip(ui, yi, pi):
+            earlier = p_val[u, :y, k]
+            j = int(np.nanargmax(earlier) if kind == "high" else np.nanargmin(earlier))
+            rec = {c: units[c].iloc[u] for c in cols}
+            rec.update(year=int(years[y]), period=names[k], period_type=types[k], record=kind,
+                       value=round(float(p_val[u, y, k]), 3), previous_record=round(float(earlier[j]), 3),
+                       previous_record_year=int(years[j]),
+                       margin_c=round(float(abs(p_val[u, y, k] - earlier[j])), 3),
+                       n_earlier_years=int(r["n_prev"][u, y, k]))
+            rows.append(rec)
+    out_cols = cols + ["year", "period", "period_type", "record", "value", "previous_record",
+                       "previous_record_year", "margin_c", "n_earlier_years"]
+    rec_df = pd.DataFrame(rows, columns=out_cols)
+    if len(rec_df):
+        order = {n: i for i, n in enumerate(names)}
+        rec_df = rec_df.assign(_o=rec_df.period.map(order)).sort_values(
+            ["year", "record", "_o", key]).drop(columns="_o").reset_index(drop=True)
+        if "faostat_code" in rec_df:
+            rec_df["faostat_code"] = rec_df["faostat_code"].astype("Int64")
+    mi = [i for i, t in enumerate(types) if t == "month"]
+    ai = names.index("Meteorological year")
+    by = pd.DataFrame({
+        "year": years,
+        "n_units_with_annual_value": (~np.isnan(p_val[:, :, ai])).sum(axis=0),
+        "annual_record_highs": r["high"][:, :, ai].sum(axis=0),
+        "annual_record_lows": r["low"][:, :, ai].sum(axis=0),
+        "monthly_record_highs": r["high"][:, :, mi].sum(axis=(0, 2)),
+        "monthly_record_lows": r["low"][:, :, mi].sum(axis=(0, 2)),
+        "units_with_a_monthly_record_high": r["high"][:, :, mi].any(axis=2).sum(axis=0),
+    })
+    by = by[(~np.isnan(p_val)).any(axis=(0, 2))].reset_index(drop=True)
+    return rec_df, by, y_rep
+
+
+def map_records(features, rec: pd.DataFrame, units: pd.DataFrame, key0: str, year: int,
+                path: Path) -> None:
+    """Countries coloured by how many months of `year` set a record high (0 = pale neutral);
+    hatching = record-high meteorological year; grey = no value that year."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import cm, colors as mcolors
+    from matplotlib.collections import PathCollection
+    r = rec[(rec.year == year) & (rec.record == "high")]
+    months = r[r.period_type == "month"].groupby(key0).size()
+    annual = set(r[r.period == "Meteorological year"][key0])
+    have = set(units[key0])
+    base = plt.get_cmap("YlOrRd")
+    cmap = mcolors.ListedColormap(["#f4f3ee"] + [base(0.15 + 0.85 * i / 11) for i in range(12)])
+    norm = mcolors.BoundaryNorm(np.arange(-0.5, 13.5, 1), 13)
+    idx = [k for k, f in enumerate(features) if f.rings]
+    fc = []
+    for k in idx:
+        c = features[k].attrs.get(key0)
+        fc.append("0.80" if c not in have else cmap(norm(int(months.get(c, 0)))))
+    fig, ax = plt.subplots(figsize=(14, 7.2))
+    ax.add_collection(PathCollection([_feature_path(features[k].rings) for k in idx],
+                                     facecolors=fc, edgecolors="white", linewidths=0.08))
+    hat = [k for k in idx if features[k].attrs.get(key0) in annual]
+    if hat:
+        with plt.rc_context({"hatch.linewidth": 0.7, "hatch.color": "#1a1a1a"}):
+            ax.add_collection(PathCollection([_feature_path(features[k].rings) for k in hat],
+                                             facecolors="none", edgecolors="#1a1a1a", linewidths=0,
+                                             hatch="////"))
+    ax.set_xlim(-180, 180); ax.set_ylim(-90, 90); ax.set_aspect("equal")
+    ax.set_xticks(range(-180, 181, 60)); ax.set_yticks(range(-90, 91, 30))
+    ax.grid(color="0.85", lw=0.4); ax.set_axisbelow(True)
+    ax.set_title(f"New country records in {year}: number of months with a record-high temperature "
+                 f"({len(months)} countries); hatched = record-high year (Dec-Nov, {len(annual)} "
+                 f"countries); grey = no value", fontsize=10)
+    sm = cm.ScalarMappable(norm=norm, cmap=cmap)
+    fig.colorbar(sm, ax=ax, shrink=0.6, pad=0.01, ticks=range(0, 13, 2), label="months with a record high")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
-                    unit_qc: dict, label, revisions: dict | None = None):
+                    unit_qc: dict, label, revisions: dict | None = None,
+                    records: dict | None = None):
     """Human-readable QC summary (Markdown) plus a machine-readable JSON."""
     summary = {"structure": s_struct, "missing_grid": s_missing, "boundaries": bnd,
                "n_cell_range_flags": n_range, "n_cell_neighbour_flags": n_nb,
-               "revisions": revisions,
+               "revisions": revisions, "records": records,
                "units": {lvl: {k: v for k, v in d.items() if not isinstance(v, pd.DataFrame)}
                          for lvl, d in unit_qc.items()}}
     (run_dir / "qc_summary.json").write_text(json.dumps(summary, indent=2, default=str))
@@ -2591,7 +2714,23 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
               "- Details: `qc_revisions.csv` (each flagged value), `qc_revisions_by_unit.csv`"]
     else:
         L += ["Not run (set revision_previous to a previous delivery)."]
-    L += ["", "## 9. Parameters", "", "```json", json.dumps(asdict(cfg), indent=2), "```", ""]
+    L += ["", "## 9. New records", ""]
+    if records:
+        for lvl, d in records.items():
+            L += [f"Records set in {d['year']} ({lvl}; a record needs >= {cfg.records_min_years} earlier "
+                  f"years; ties are not records):", "",
+                  f"- Monthly record highs: **{d['monthly_highs']}** in {d['units_monthly_high']} units; "
+                  f"monthly record lows: {d['monthly_lows']}",
+                  f"- Record-high meteorological year (Dec-Nov): **{d['annual_highs']}** units"
+                  + (f" ({', '.join(d['annual_high_names'][:15])}"
+                     + (", ..." if len(d['annual_high_names']) > 15 else "") + ")" if d['annual_high_names'] else ""),
+                  f"- Record-low meteorological year: {d['annual_lows']} units",
+                  f"- Details: `records_{lvl}.csv`; records per year since the start: "
+                  f"`records_by_year_{lvl}.csv`" + ("; map `map_records_%d.png`" % d["year"]
+                                                    if d.get("map") else ""), ""]
+    else:
+        L += ["Not written (records_report is false)."]
+    L += ["", "## 10. Parameters", "", "```json", json.dumps(asdict(cfg), indent=2), "```", ""]
     (run_dir / "qc_report.md").write_text("\n".join(L), encoding="utf-8")
 
 
@@ -2689,6 +2828,7 @@ def run(cfg: Config) -> Path:
     years = grid.years[::12]
     results, unit_qc = {}, {}
     revision_summary = None
+    records_summary, records_frames = {}, {}
     for level, (units, w) in level_units.items():
         key = cfg.admin0_code_field if level == "admin0" else cfg.admin1_code_field
         LOG.info("Aggregating %s (%d units)...", level, len(units))
@@ -2781,6 +2921,25 @@ def run(cfg: Config) -> Path:
                           "n_missing_months": int(np.isnan(vv).sum()),
                           "n_possible_months": int(vv.size), "flag_counts": flag_counts}
         results[level] = (units, p_val, years)
+        if cfg.records_report:
+            rec_df, rec_by, y_rep = records_tables(units, key, p_val, years, cfg)
+            rec_df.to_csv(run_dir / f"records_{level}.csv", index=False)
+            rec_by.to_csv(run_dir / f"records_by_year_{level}.csv", index=False)
+            rr = rec_df[rec_df.year == y_rep]
+            name_col = cfg.admin0_name_field if level == "admin0" else cfg.admin1_name_field
+            ann = rr[(rr.record == "high") & (rr.period == "Meteorological year")]
+            records_summary[level] = {
+                "year": y_rep,
+                "monthly_highs": int(((rr.record == "high") & (rr.period_type == "month")).sum()),
+                "monthly_lows": int(((rr.record == "low") & (rr.period_type == "month")).sum()),
+                "units_monthly_high": int(rr[(rr.record == "high") & (rr.period_type == "month")][key].nunique()),
+                "annual_highs": int(len(ann)),
+                "annual_lows": int(((rr.record == "low") & (rr.period == "Meteorological year")).sum()),
+                "annual_high_names": [str(x) for x in (ann[name_col] if name_col in ann else ann[key])]}
+            records_frames[level] = (rec_df, y_rep)
+            LOG.info("  records %s: %d new records from %d (%d monthly record highs, %d record-high years)",
+                     level, len(rec_df), y_rep, records_summary[level]["monthly_highs"],
+                     records_summary[level]["annual_highs"])
 
     miss_df.to_csv(run_dir / "qc_missing_by_month.csv", index=False)
     range_df.to_csv(run_dir / "qc_cell_range_flags.csv", index=False)
@@ -2801,8 +2960,14 @@ def run(cfg: Config) -> Path:
         freq[target] = nb_flags[:grid.n_published].mean(axis=0)
         freq = freq.reshape(len(grid.lat), len(grid.lon))
         make_maps(features, level_units, results, grid, freq, cfg, run_dir, label)
+        if "admin0" in records_frames and features:
+            rec_df, y_rep = records_frames["admin0"]
+            map_records(features, rec_df, results["admin0"][0], cfg.admin0_code_field, y_rep,
+                        run_dir / f"map_records_{y_rep}.png")
+            records_summary["admin0"]["map"] = True
     write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd,
-                    len(range_df), len(nb_df), unit_qc, label, revision_summary)
+                    len(range_df), len(nb_df), unit_qc, label, revision_summary,
+                    records_summary or None)
     prov["elapsed_s"] = round(time.time() - t_start, 1)
     (run_dir / "provenance.json").write_text(json.dumps(prov, indent=2, default=str))
     LOG.info("Done in %.1f s. Outputs in %s", prov["elapsed_s"], run_dir)

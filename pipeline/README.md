@@ -1,4 +1,4 @@
-# GISTEMP to GAUL pipeline (v0.6.0)
+# GISTEMP to GAUL pipeline (v0.7.0)
 
 Python workflow that turns NASA GISS Surface Temperature Analysis (GISTEMP v4) gridded monthly
 anomalies into country values for the FAOSTAT *Temperature change on land* domain, with
@@ -31,7 +31,7 @@ python gistemp_to_gaul.py --config configs/prototype.json --set qc_neighbor_chec
 
 # tests
 python tests/test_synthetic.py           # 20 end-to-end checks on synthetic data (about 1 min)
-python tests/test_pipeline.py            # 30 tests of the v0.2-v0.6 features (about 2 min)
+python tests/test_pipeline.py            # 32 tests of the v0.2-v0.7 features (about 2 min)
 ```
 
 A full run on the GISS 0.5-degree binary takes about 75 seconds and needs about 3.2 GB of memory
@@ -167,6 +167,10 @@ Every setting can be given in a JSON file (`--config`) or on the command line
 | `write_giss_csv` **new** | true | GISS-format `<code>.csv` files + `data.zip` |
 | `giss_csv_key` **new** | `faostat` | file names: `faostat`, `gaul2024` or `gaul2015` |
 | `giss_csv_placeholders` **new** | `[]` | codes written as all-missing files if absent (GISS setup: `[0, 32]`) |
+| `records_report` **new** | true | write the new-records report (see New records) |
+| `records_from_year` **new** | none | report records set from this year on; none = the last year with data |
+| `records_min_years` **new** | 30 | a record needs at least this many earlier years |
+| `records_lows` **new** | true | also report record lows |
 | `make_maps`, `data_dir`, `out_dir`, `run_label` | true, `data`, `outputs`, automatic | |
 
 ## Outputs (`outputs/<run_label>/`)
@@ -180,8 +184,9 @@ Every setting can be given in a JSON file (`--config`) or on the command line
 | `weights_admin0.csv.gz` | the weight of every (country, cell) pair actually used |
 | `baseline_statistics_admin0.csv` | 1951-1980 mean and standard deviation per country and period |
 | `qc_report.md`, `qc_summary.json` | quality control summary (human / machine readable) |
+| `records_admin0.csv`, `records_by_year_admin0.csv` | new country records in the report year; records per year since 1880 |
 | `qc_*.csv` | QC details: missing data by month, per country, cell flags, boundary overlaps, revisions |
-| `map_*.png` | boundaries, latest metANN; where the neighbour check fires (only when it is on) |
+| `map_*.png` | boundaries, latest metANN, new records (`map_records_<year>.png`); where the neighbour check fires (only when it is on) |
 | `provenance.json`, `run.log` | exactly what was run: file checksums, all settings, versions, timings |
 
 Columns of the long table: country code and name (and ISO3 / continent for GAUL 2024),
@@ -194,6 +199,18 @@ usual;
 `FLAGGED_CELLS` >= 10% of the weight comes from cells flagged by the cell checks (range, implausible
 magnitude, and the neighbour check when it is on);
 `SUBGRID_UNIT` country smaller than the sampling resolution).
+
+## New records
+
+Every run lists, for each country, the periods (12 months, 4 seasons, meteorological year,
+calendar year) whose value is higher (or lower) than every earlier year of the same period, with
+at least 30 earlier years; ties do not count. `records_admin0.csv` holds the records set in the
+report year (default: the last year with data) with the previous record, its year and the margin;
+`records_by_year_admin0.csv` counts the records of every year since 1880; `map_records_<year>.png`
+colours each country by the number of record-high months that year (hatched = record-high
+meteorological year). Records report the warming on purpose and are kept separate from the QC
+flags. Prototype run, 2025: 152 record-high country-months in 98 of 246 countries, 17 countries with
+a record-high meteorological year (Kazakhstan, Kyrgyzstan, Uzbekistan, Bhutan, ...), no record lows.
 
 ## Quality control
 

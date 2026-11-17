@@ -1,4 +1,4 @@
-# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.6.0)
+# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.7.0)
 
 Work by NASA GISS / Columbia (CCSR) for GISTEMP and FAO on the FAOSTAT *Temperature change on
 land* domain: an updated, documented, reproducible workflow that turns GISTEMP gridded

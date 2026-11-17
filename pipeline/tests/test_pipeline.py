@@ -272,8 +272,8 @@ def write_synthetic_mask(path, seed=1):
 
 
 def _run_workflow(tmp, **over):
-    cfg = g.load_config(None, dict(data_dir=str(Path(tmp) / "data"), out_dir=str(Path(tmp) / "out"),
-                                   make_maps=False, **over))
+    base = dict(data_dir=str(Path(tmp) / "data"), out_dir=str(Path(tmp) / "out"), make_maps=False)
+    cfg = g.load_config(None, {**base, **over})
     return g.run(cfg)
 
 
@@ -789,6 +789,65 @@ def test_config_validation():
     cfg = g.load_config(None, dict(boundary_source="giss_mask", giss_mask_file="x.npy",
                                    border_rule="full_cell"))
     assert cfg.admin0_code_field == "gaul2015_code" and cfg.iso3_field is None
+
+
+# =============================================================================
+# New records report
+# =============================================================================
+
+def test_find_records():
+    """Record = beats every earlier year (ties do not count), with >= records_min_years earlier
+    years; previous record value, year and margin are reported."""
+    ny = 60
+    years = np.arange(1966, 1966 + ny)
+    p = np.zeros((3, ny, 18))
+    p[0, :, :] = 0.0
+    p[0, 20, 0] = 1.0                         # Jan 1986: high, but only 20 earlier years -> not a record
+    p[0, 40, 0] = 1.5                         # Jan 2006: record (40 earlier years)
+    p[0, 59, 0] = 1.8                         # Jan 2025: record, previous 1.5 in 2006
+    p[0, 59, 16] = 0.7                        # Meteorological year 2025: record
+    p[1, :, :] = 0.0
+    p[1, 59, 1] = 0.0                         # Feb 2025 ties the earlier values -> not a record
+    p[1, 59, 2] = -2.0                        # Mar 2025: record low
+    p[2, :, :] = np.nan                       # no data -> nothing
+    cfg = g.Config()
+    r = g.find_records(p, cfg)
+    assert not r["high"][0, 20, 0] and r["high"][0, 40, 0] and r["high"][0, 59, 0]
+    assert not r["high"][1, 59, 1] and r["low"][1, 59, 2] and not r["high"][2].any()
+    units = pd.DataFrame({"gaul0_code": [1, 2, 3], "gaul0_name": ["A", "B", "C"],
+                          "faostat_code": pd.array([11, pd.NA, 33], dtype="Int64")})
+    rec, by, y = g.records_tables(units, "gaul0_code", p, years, cfg)
+    assert y == 2025 and set(rec.year) == {2025}
+    jan = rec[(rec.gaul0_code == 1) & (rec.period == "Jan")].iloc[0]
+    assert (jan.record, jan.value, jan.previous_record, jan.previous_record_year) == ("high", 1.8, 1.5, 2006)
+    assert abs(jan.margin_c - 0.3) < 1e-9 and jan.n_earlier_years == 59 and jan.faostat_code == 11
+    assert ((rec.gaul0_code == 1) & (rec.period == "Meteorological year")).sum() == 1
+    assert ((rec.gaul0_code == 2) & (rec.period == "Mar") & (rec.record == "low")).sum() == 1
+    row = by[by.year == 2025].iloc[0]
+    assert row.annual_record_highs == 1 and row.monthly_record_lows == 1 and row.units_with_a_monthly_record_high == 1
+    assert by[by.year == 2006].monthly_record_highs.iloc[0] == 1
+    rec2, _, y2 = g.records_tables(units, "gaul0_code", p, years, g.Config(records_from_year=2000, records_lows=False))
+    assert y2 == 2000 and set(rec2.year) == {2006, 2025} and (rec2.record == "high").all()
+
+
+def test_records_in_workflow():
+    """A workflow run writes the records tables and a QC report section."""
+    import test_synthetic as ts
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "SYN_L1"
+        ts.write_shapefile(base, ts.FEATURES)
+        ts.write_gistemp(Path(tmp) / "syn.nc")
+        rd = _run_workflow(tmp, boundaries=str(base.with_suffix(".shp")),
+                           gistemp_file=str(Path(tmp) / "syn.nc"), run_label="rec", make_maps=True)
+        rec = pd.read_csv(rd / "records_admin0.csv")
+        by = pd.read_csv(rd / "records_by_year_admin0.csv")
+        rep = (rd / "qc_report.md").read_text()
+        maps = sorted(f.name for f in rd.glob("map_records_*.png"))
+    assert {"year", "period", "record", "value", "previous_record", "previous_record_year",
+            "margin_c", "n_earlier_years", "faostat_code"} <= set(rec.columns)
+    assert (rec.year == 2025).all() and (rec.n_earlier_years >= 30).all()
+    assert (rec.margin_c > 0).all() and len(by) > 100
+    assert "## 9. New records" in rep and maps == ["map_records_2025.png"]
 
 
 # =============================================================================

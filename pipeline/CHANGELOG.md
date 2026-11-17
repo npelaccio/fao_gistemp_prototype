@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0 (November 2026)
+
+### Added
+- **New-records report** (`records_report`, on by default): for every country and period
+  (12 months, 4 seasons, meteorological year, calendar year), values higher (record high) or lower
+  (record low) than every earlier year, with at least `records_min_years` (30) earlier years; ties
+  do not count. Outputs: `records_<level>.csv` (records set in the report year: default the last
+  year with data, or from `records_from_year`; with the previous record, its year, the margin and
+  the number of earlier years), `records_by_year_<level>.csv` (record counts for every year), and
+  `map_records_<year>.png` (countries coloured by record-high months; hatched = record-high
+  meteorological year). QC report section 9 "New records"; `records_lows` turns lows off.
+- Prototype run, 2025: 152 record-high country-months in 98 of 246 countries; 17 countries with a
+  record-high meteorological year; no record lows. 2016-2025 average: 51 annual record highs a year
+  (1951-2000: 11).
+
 ## 0.6.0 (November 2026)
 
 ### Changed

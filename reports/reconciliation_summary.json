@@ -61,28 +61,28 @@
   "timing": {
     "A": {
       "reused": false,
-      "elapsed_s": 66.8,
+      "elapsed_s": 63.9,
       "max_rss_gb_process": 4.81
     },
     "B": {
       "reused": false,
-      "elapsed_s": 63.3,
-      "max_rss_gb_process": 5.35
+      "elapsed_s": 64.6,
+      "max_rss_gb_process": 5.36
     },
     "C": {
       "reused": false,
-      "elapsed_s": 62.3,
-      "max_rss_gb_process": 5.35
+      "elapsed_s": 62.6,
+      "max_rss_gb_process": 5.36
     },
     "C_legacy": {
       "reused": false,
-      "elapsed_s": 64.5,
-      "max_rss_gb_process": 5.35
+      "elapsed_s": 62.7,
+      "max_rss_gb_process": 5.36
     },
     "C_2deg": {
       "reused": false,
-      "elapsed_s": 22.4,
-      "max_rss_gb_process": 5.35
+      "elapsed_s": 19.6,
+      "max_rss_gb_process": 5.36
     }
   },
   "years": [
