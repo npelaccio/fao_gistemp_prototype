@@ -233,7 +233,7 @@ Records set in every year of the record, counted over all countries: shows how o
 
 ### `map_records_<year>.png`
 
-countries coloured by how many months of that year set a record high (0-12); hatching marks a record-high meteorological year; grey = no value. Drawn only with polygon boundaries.
+countries coloured by how many months of that year set a record high (1-12, yellow to dark red); near-white = no record month; hatching = record-high meteorological year (Dec-Nov); dark grey = no value for that year; sea in light blue. A country can be hatched but white: its year was the warmest on record although no single month was. Drawn only with polygon boundaries.
 
 ### `baseline_statistics_admin0.csv`
 

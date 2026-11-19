@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 (November 2026)
+
+### Changed
+- Records map easier to read: sea in light blue, "no record month" near-white, "no value" dark
+  grey (the two were nearly the same pale shade before), lighter country outlines so dense
+  coastlines no longer look grey, and a legend for the hatching (record-high year), no record
+  month and no value.
+
 ## 0.7.0 (November 2026)
 
 ### Added

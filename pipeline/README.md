@@ -1,4 +1,4 @@
-# GISTEMP to GAUL pipeline (v0.7.0)
+# GISTEMP to GAUL pipeline (v0.7.1)
 
 Python workflow that turns NASA GISS Surface Temperature Analysis (GISTEMP v4) gridded monthly
 anomalies into country values for the FAOSTAT *Temperature change on land* domain, with
@@ -207,8 +207,8 @@ calendar year) whose value is higher (or lower) than every earlier year of the s
 at least 30 earlier years; ties do not count. `records_admin0.csv` holds the records set in the
 report year (default: the last year with data) with the previous record, its year and the margin;
 `records_by_year_admin0.csv` counts the records of every year since 1880; `map_records_<year>.png`
-colours each country by the number of record-high months that year (hatched = record-high
-meteorological year). Records report the warming on purpose and are kept separate from the QC
+colours each country by the number of record-high months that year (near-white = none; hatched =
+record-high meteorological year; dark grey = no value). Records report the warming on purpose and are kept separate from the QC
 flags. Prototype run, 2025: 152 record-high country-months in 98 of 246 countries, 17 countries with
 a record-high meteorological year (Kazakhstan, Kyrgyzstan, Uzbekistan, Bhutan, ...), no record lows.
 

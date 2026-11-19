@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
@@ -2599,28 +2599,31 @@ def records_tables(units: pd.DataFrame, key: str, p_val: np.ndarray, years: np.n
 
 def map_records(features, rec: pd.DataFrame, units: pd.DataFrame, key0: str, year: int,
                 path: Path) -> None:
-    """Countries coloured by how many months of `year` set a record high (0 = pale neutral);
-    hatching = record-high meteorological year; grey = no value that year."""
+    """Countries coloured by how many months of `year` set a record high (0 = near-white);
+    hatching = record-high meteorological year; dark grey = no value that year."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib import cm, colors as mcolors
     from matplotlib.collections import PathCollection
+    from matplotlib.patches import Patch
+    NO_DATA, ZERO = "#8f8f8f", "#fdfcf7"
     r = rec[(rec.year == year) & (rec.record == "high")]
     months = r[r.period_type == "month"].groupby(key0).size()
     annual = set(r[r.period == "Meteorological year"][key0])
     have = set(units[key0])
     base = plt.get_cmap("YlOrRd")
-    cmap = mcolors.ListedColormap(["#f4f3ee"] + [base(0.15 + 0.85 * i / 11) for i in range(12)])
+    cmap = mcolors.ListedColormap([ZERO] + [base(0.15 + 0.85 * i / 11) for i in range(12)])
     norm = mcolors.BoundaryNorm(np.arange(-0.5, 13.5, 1), 13)
     idx = [k for k, f in enumerate(features) if f.rings]
     fc = []
     for k in idx:
         c = features[k].attrs.get(key0)
-        fc.append("0.80" if c not in have else cmap(norm(int(months.get(c, 0)))))
+        fc.append(NO_DATA if c not in have else cmap(norm(int(months.get(c, 0)))))
     fig, ax = plt.subplots(figsize=(14, 7.2))
+    ax.set_facecolor("#eaf1f6")                                    # sea, so near-white land stands out
     ax.add_collection(PathCollection([_feature_path(features[k].rings) for k in idx],
-                                     facecolors=fc, edgecolors="white", linewidths=0.08))
+                                     facecolors=fc, edgecolors="#dadada", linewidths=0.04))
     hat = [k for k in idx if features[k].attrs.get(key0) in annual]
     if hat:
         with plt.rc_context({"hatch.linewidth": 0.7, "hatch.color": "#1a1a1a"}):
@@ -2629,10 +2632,15 @@ def map_records(features, rec: pd.DataFrame, units: pd.DataFrame, key0: str, yea
                                              hatch="////"))
     ax.set_xlim(-180, 180); ax.set_ylim(-90, 90); ax.set_aspect("equal")
     ax.set_xticks(range(-180, 181, 60)); ax.set_yticks(range(-90, 91, 30))
-    ax.grid(color="0.85", lw=0.4); ax.set_axisbelow(True)
-    ax.set_title(f"New country records in {year}: number of months with a record-high temperature "
-                 f"({len(months)} countries); hatched = record-high year (Dec-Nov, {len(annual)} "
-                 f"countries); grey = no value", fontsize=10)
+    ax.grid(color="white", lw=0.4); ax.set_axisbelow(True)
+    ax.set_title(f"New country records in {year}: colour = number of months with a record-high "
+                 f"temperature ({len(months)} countries with at least one)", fontsize=11)
+    with plt.rc_context({"hatch.linewidth": 0.7, "hatch.color": "#1a1a1a"}):
+        handles = [Patch(facecolor=ZERO, edgecolor="#1a1a1a", hatch="////", linewidth=0.5,
+                         label=f"record-high year, Dec-Nov ({len(annual)} countries)"),
+                   Patch(facecolor=ZERO, edgecolor="#b9b9b9", label="no record month"),
+                   Patch(facecolor=NO_DATA, edgecolor="#b9b9b9", label="no value for this year")]
+        ax.legend(handles=handles, loc="lower left", fontsize=9, framealpha=0.95)
     sm = cm.ScalarMappable(norm=norm, cmap=cmap)
     fig.colorbar(sm, ax=ax, shrink=0.6, pad=0.01, ticks=range(0, 13, 2), label="months with a record high")
     fig.tight_layout()
