@@ -140,7 +140,7 @@ html { scroll-behavior: smooth; }
 </nav>
 
 <main>
-<p class="eyebrow">FAOSTAT Temperature change on land · v0.7.1</p>
+<p class="eyebrow">FAOSTAT Temperature change on land · v0.8.0</p>
 <h1 id="overview">GISTEMP to GAUL, explained</h1>
 <p class="lede">What was built, why each piece exists, and how to read every number it produces. Written for the people who will run, review and extend the work.</p>
 
@@ -482,6 +482,28 @@ html { scroll-behavior: smooth; }
 <p><b>FAOSTAT codes for GAUL 2024 units.</b> A GAUL 2024 unit takes the FAOSTAT code of the GAUL 2015 unit that makes up most of it, if that unit has a code, is not split, and has this GAUL 2024 unit as its own best match. 241 of 272 units get a code and no code is used twice. The rest, and the doubtful cases, are in <code>reports/crosswalk_review.md</code> as questions for FAO.</p>
 </div>
 
+<h3 id="faostat-codes">How FAOSTAT codes flow, and how FAO changes them</h3>
+<div class="prose">
+<p>FAOSTAT codes are <b>labels only</b>: they never change a temperature value. Every GAUL 2024 country gets its values whether or not it has a code.</p>
+<p><b>Today</b>, GISS delivers one file per GAUL 2015 country (<code>1.csv</code>, <code>148.csv</code>, …). FAO's own <code>mapping.csv</code> has one row per GAUL 2015 code: <code>ADM0</code> (the GAUL 2015 code), <code>FS</code> (its FAOSTAT code, 0 = none) and an unused pixel count. FAO looks up each file's code in it to know which FAOSTAT area it belongs to; files with FS = 0 are not published.</p>
+<p><b>With GAUL 2024</b>, the codes pass through three layers:</p>
+</div>
+<div class="tablewrap"><table>
+<thead><tr><th>Layer</th><th>File</th><th>Written by</th></tr></thead>
+<tbody>
+<tr><td>1. FAO's GAUL 2015 table</td><td><code>mapping.csv</code></td><td>FAO (input)</td></tr>
+<tr><td>2. Proposed codes for GAUL 2024 countries</td><td><code>pipeline/crosswalk/crosswalk_gaul2024_units.csv</code> (<code>faostat_code</code>, reason in <code>faostat_rule</code>)</td><td><code>crosswalk.py</code>; rewritten whenever it runs</td></tr>
+<tr><td>3. FAO's decisions</td><td><b><code>pipeline/crosswalk/faostat_overrides.csv</code></b></td><td>FAO, by hand; never rewritten by any script</td></tr>
+</tbody></table></div>
+<div class="prose">
+<p>On every run the pipeline reads layer 2 and applies layer 3 on top. The final codes appear as <code>faostat_code</code> in the long, records and units tables and in the names of the GISS-format files. The units table also records where each code came from (<code>faostat_source</code>: crosswalk or override) and the note (<code>faostat_note</code>).</p>
+<p><b>To change a code</b>, FAO adds a row to the overrides file: the GAUL 2024 code (look it up in the crosswalk table), the FAOSTAT code (empty = no FAOSTAT code) and a note saying who decided and why. Lines starting with <code>#</code> are comments. For example (illustrative, not decisions):</p>
+<p class="mono" style="display:block;white-space:pre;overflow-x:auto;padding:8px 12px">gaul2024_gaul0_code,gaul2024_name,faostat_code,note
+261,Palestine,299,FAO decision 2026-12: publish under FAOSTAT 299
+340,Aland Islands,,FAO decision 2026-12: no separate FAOSTAT series</p>
+<p>The next run applies them. A row that cannot be applied (a GAUL code that does not exist, the same country twice, a code that is not a number) stops the run with a clear message; a FAOSTAT code given to two countries produces a warning. The QC report and <code>provenance.json</code> list every override applied. Editing the crosswalk table itself would not last: <code>crosswalk.py</code> rewrites it. The questions FAO needs to answer are in <code>reports/crosswalk_review.md</code>, which also points to this file.</p>
+</div>
+
 <h2 id="reconciliation">The reconciliation</h2>
 <div class="prose">
 <p><code>reconcile.py</code> runs the five configurations and first checks that A reproduces GISS's delivery: same values to 0.0015 °C, same missing values, files treated as matching when GISS wrote an all-missing placeholder (0.csv, 32.csv). If A fails, it stops. Then, for every country that is one-to-one in the crosswalk, it compares the annual series over 1961–2025, always as later minus earlier configuration:</p>
@@ -530,6 +552,14 @@ html { scroll-behavior: smooth; }
 <tr><th scope="row"><code>faostat_code</code></th><td>The FAOSTAT code given to this unit: that of its dominant GAUL 2015 source, if that source has a code, is not split, and has this unit as its own best match. Blank otherwise.</td></tr>
 <tr><th scope="row"><code>faostat_rule</code></th><td>Why it got that code, or why it got none: &#x27;one_to_one&#x27;; &#x27;dominant source merged: review&#x27; (Liechtenstein); &#x27;dominant GAUL 2015 unit ... has no FAOSTAT code (FS=0)&#x27;; &#x27;... is split over several GAUL 2024 units&#x27; (Curacao); &#x27;... is assigned to another GAUL 2024 unit&#x27; (Akrotiri, Dekelia, Aland); &#x27;no GAUL 2015 source&#x27;.</td></tr>
 <tr><th scope="row"><code>absorbs_faostat_codes</code></th><td>Other GAUL 2015 units with their own FAOSTAT code that now lie inside this unit; their FAOSTAT series would end (Palestine absorbs 76 Gaza Strip; US Minor Outlying Islands absorbs 111, 139, 242).</td></tr>
+</tbody></table></div>
+</div>
+<div class="gfile"><h4><code>pipeline/crosswalk/faostat_overrides.csv</code></h4><p>FAO&#x27;s decisions on FAOSTAT codes for GAUL 2024 countries, applied by the pipeline on top of the codes in crosswalk_gaul2024_units.csv on every run. Written by hand; no script ever rewrites it. Lines starting with # are comments.</p>
+<div class="tablewrap"><table class="gloss"><tbody>
+<tr><th scope="row"><code>gaul2024_gaul0_code</code></th><td>The GAUL 2024 country (look it up in crosswalk_gaul2024_units.csv). Each country at most once.</td></tr>
+<tr><th scope="row"><code>gaul2024_name</code></th><td>The country name, for readability only.</td></tr>
+<tr><th scope="row"><code>faostat_code</code></th><td>The FAOSTAT area code to use; empty = no FAOSTAT code.</td></tr>
+<tr><th scope="row"><code>note</code></th><td>Who decided, when and why.</td></tr>
 </tbody></table></div>
 </div>
 <div class="gfile"><h4><code>crosswalk_review.md</code></h4><p>The questions for FAO, built from the two tables above: policy cases, units that are not one-to-one, units without a FAOSTAT code, codes that need confirmation, name differences.</p>
@@ -610,6 +640,8 @@ html { scroll-behavior: smooth; }
 <tr><th scope="row"><code>area_km2_full_cell</code></th><td>Total area of every cell the country touches.</td></tr>
 <tr><th scope="row"><code>weight_method</code></th><td>area_fraction, subgrid_fallback (country smaller than a sample spacing, put in one cell) or giss_mask.</td></tr>
 <tr><th scope="row"><code>crosswalk columns</code></th><td>Everything from the crosswalk table (see crosswalk_gaul2024_units.csv); area_km2_on_grid_crosswalk is the crosswalk&#x27;s own area estimate.</td></tr>
+<tr><th scope="row"><code>faostat_source</code></th><td>Where the faostat_code comes from: crosswalk (proposed by crosswalk.py), override (faostat_overrides.csv) or empty (no code).</td></tr>
+<tr><th scope="row"><code>faostat_note</code></th><td>The note of the override, if any.</td></tr>
 </tbody></table></div>
 </div>
 <div class="gfile"><h4><code>weights_admin0.csv.gz</code></h4><p>The exact weights used: one row per (country, cell) pair.</p>
@@ -688,6 +720,7 @@ html { scroll-behavior: smooth; }
   <li>Akrotiri, Dekelia, Åland and the disputed areas have no FAOSTAT code.</li>
   <li>Publish limited-coverage values with a flag, or withhold them?</li>
 </ul>
+<p>FAO records its answers on codes in <code>pipeline/crosswalk/faostat_overrides.csv</code> (see <a href="#faostat-codes">How FAOSTAT codes flow</a>).</p>
 <h3>For GISS</h3>
 <ul>
   <li>Confirm that the 0.5° file copies box values (the blockiness); if the box layout is known, the neighbour check could use it directly.</li>

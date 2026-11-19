@@ -851,6 +851,86 @@ def test_records_in_workflow():
 
 
 # =============================================================================
+# FAOSTAT code overrides
+# =============================================================================
+
+def _override_units():
+    return pd.DataFrame({"gaul0_code": [1, 2, 3, 4], "gaul0_name": ["A", "B", "C", "D"],
+                         "faostat_code": pd.array([11, 22, pd.NA, 44], dtype="Int64")})
+
+
+def test_faostat_overrides():
+    """Override rows replace, remove or add codes; comments are ignored; the source and note of
+    every code are recorded; a code used twice is reported."""
+    with tempfile.TemporaryDirectory() as tmp:
+        f = Path(tmp) / "ov.csv"
+        f.write_text("# FAO decisions\n# lines with # are ignored\n"
+                     "gaul2024_gaul0_code,gaul2024_name,faostat_code,note\n"
+                     "2,B,299,FAO 2026-12: use the new code\n"
+                     "4,D,,no FAOSTAT series\n"
+                     "3,C,11,same as A by mistake\n")
+        cfg = g.Config(faostat_overrides_csv=str(f))
+        u, info = g.apply_faostat_overrides(_override_units(), "gaul0_code", cfg)
+        assert list(u.faostat_code.astype("object").where(u.faostat_code.notna(), None)) == [11, 299, 11, None]
+        assert list(u.faostat_source) == ["crosswalk", "override", "override", "override"]
+        assert u.faostat_note.iloc[1] == "FAO 2026-12: use the new code"
+        assert info["applied"] == 3 and info["duplicate_faostat_codes"] == [11]
+        assert {"gaul2024_gaul0_code": 2, "name": "B", "from": 22, "to": 299} in info["changes"]
+        # header-only file: nothing changes
+        f.write_text("gaul2024_gaul0_code,gaul2024_name,faostat_code,note\n")
+        u2, info2 = g.apply_faostat_overrides(_override_units(), "gaul0_code", cfg)
+        assert info2["applied"] == 0 and list(u2.faostat_source) == ["crosswalk"] * 2 + [""] + ["crosswalk"]
+        # GISS-mask runs (GAUL 2015 units) are not touched
+        u3, info3 = g.apply_faostat_overrides(_override_units(), "gaul0_code",
+                                              g.Config(faostat_overrides_csv=str(f), boundary_source="giss_mask",
+                                                       giss_mask_file="x", border_rule="full_cell"))
+        assert info3["applied"] == 0
+
+
+def test_faostat_overrides_reject_mistakes():
+    """Unknown or repeated GAUL codes, a missing column and a non-numeric code are refused."""
+    bad = {"unknown": "gaul2024_gaul0_code,faostat_code\n9,99\n",
+           "repeated": "gaul2024_gaul0_code,faostat_code\n2,5\n2,6\n",
+           "column": "gaul2024_code,faostat_code\n2,5\n",
+           "text": "gaul2024_gaul0_code,faostat_code\n2,Palestine\n"}
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, text in bad.items():
+            f = Path(tmp) / f"{name}.csv"
+            f.write_text(text)
+            try:
+                g.apply_faostat_overrides(_override_units(), "gaul0_code", g.Config(faostat_overrides_csv=str(f)))
+            except ValueError:
+                continue
+            raise AssertionError(f"{name}: not refused")
+
+
+def test_faostat_overrides_in_workflow():
+    """A run with a crosswalk and overrides names the GISS-format files by the overridden codes
+    and reports the overrides in the QC report and provenance."""
+    import json
+    import test_synthetic as ts
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "SYN_L1"
+        ts.write_shapefile(base, ts.FEATURES)
+        ts.write_gistemp(Path(tmp) / "syn.nc")
+        cwp, ovp = Path(tmp) / "cw.csv", Path(tmp) / "ov.csv"
+        pd.DataFrame({"gaul2024_gaul0_code": [1, 2, 3], "faostat_code": [11, 22, pd.NA]}).to_csv(cwp, index=False)
+        ovp.write_text("gaul2024_gaul0_code,faostat_code,note\n2,222,changed\n3,33,added\n")
+        rd = _run_workflow(tmp, boundaries=str(base.with_suffix(".shp")), gistemp_file=str(Path(tmp) / "syn.nc"),
+                           run_label="ov", crosswalk_csv=str(cwp), crosswalk_key="gaul2024_gaul0_code",
+                           faostat_overrides_csv=str(ovp))
+        files = sorted(f.name for f in (rd / "giss_csv").glob("*.csv"))
+        units = pd.read_csv(rd / "units_admin0.csv").set_index("gaul0_code")
+        long = pd.read_csv(rd / "temperature_change_admin0_long.csv")
+        rep = (rd / "qc_report.md").read_text()
+        prov = json.loads((rd / "provenance.json").read_text())
+    assert "222.csv" in files and "33.csv" in files and "22.csv" not in files and "11.csv" in files
+    assert units.loc[2, "faostat_source"] == "override" and units.loc[1, "faostat_source"] == "crosswalk"
+    assert set(long[long.gaul0_code == 3].faostat_code) == {33}
+    assert "overrides `ov.csv` (2 applied" in rep and prov["faostat_overrides"]["applied"] == 2
+
+
+# =============================================================================
 # Runner
 # =============================================================================
 

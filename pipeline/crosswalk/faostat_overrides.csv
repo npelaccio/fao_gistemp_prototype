@@ -1,0 +1,10 @@
+# FAOSTAT code decisions for GAUL 2024 countries, made by FAO.
+# Each row replaces the code proposed in crosswalk_gaul2024_units.csv (one row per GAUL 2024 country).
+#   gaul2024_gaul0_code  the GAUL 2024 country code (look it up in crosswalk_gaul2024_units.csv)
+#   gaul2024_name        the country name, for readability only
+#   faostat_code         the FAOSTAT area code to use; leave it empty for "no FAOSTAT code"
+#   note                 why (who decided, when, reference)
+# Lines starting with # are ignored (do not use # inside a row). The pipeline applies this file on every
+# run; crosswalk.py never rewrites it. Example only, not a decision:
+# 261,Palestine,299,FAO decision of <date>: publish GAUL 2024 Palestine under FAOSTAT code 299
+gaul2024_gaul0_code,gaul2024_name,faostat_code,note

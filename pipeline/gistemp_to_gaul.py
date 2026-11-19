@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 WEIGHTS_VERSION = "w3"   # bump when the feature-weight computation changes (cache key)
 LOG = logging.getLogger("gistemp_to_gaul")
 
@@ -163,6 +163,11 @@ class Config:
                                          # or crosswalk_gaul2015_gaul2024_faostat.csv for giss_mask);
                                          # its faostat_code column goes into the long table
     crosswalk_key: str = "gaul0_code"    # join column in crosswalk_csv
+    faostat_overrides_csv: str | None = None  # FAO's own decisions on FAOSTAT codes, applied on
+                                         # top of crosswalk_csv (e.g. crosswalk/faostat_overrides.csv);
+                                         # one row per GAUL 2024 unit: gaul2024_gaul0_code,
+                                         # faostat_code (blank = no FAOSTAT code), note.
+                                         # Never rewritten by crosswalk.py
 
     # --- Folders ----------------------------------------------------------------
     data_dir: str = "data"
@@ -2228,6 +2233,79 @@ def attach_crosswalk(units: pd.DataFrame, key: str, cfg: Config) -> pd.DataFrame
     return out
 
 
+def apply_faostat_overrides(units: pd.DataFrame, key: str, cfg: Config) -> tuple[pd.DataFrame, dict | None]:
+    """
+    Apply cfg.faostat_overrides_csv: FAO's decisions on the FAOSTAT code of GAUL 2024 units,
+    replacing the code proposed by the crosswalk. Columns: gaul2024_gaul0_code (required),
+    faostat_code (a number, or blank for "no FAOSTAT code"), note (why; optional); any other
+    column (e.g. gaul2024_name, decided_by, date) is kept as information only.
+    Adds faostat_source ("crosswalk", "override" or blank) and faostat_note to the units.
+    Raises on rows that cannot be applied (unknown or repeated GAUL code, non-numeric code);
+    warns when two units end up with the same FAOSTAT code.
+    """
+    if "faostat_code" not in units:
+        units = units.assign(faostat_code=pd.array([pd.NA] * len(units), dtype="Int64"))
+    units = units.copy()
+    units["faostat_source"] = np.where(units["faostat_code"].notna(), "crosswalk", "")
+    units["faostat_note"] = ""
+    if not cfg.faostat_overrides_csv:
+        return units, None
+    path = Path(cfg.faostat_overrides_csv)
+    if cfg.boundary_source != "shapefile":
+        LOG.info("  FAOSTAT overrides not applied: units are %s codes, overrides are keyed on GAUL 2024",
+                 cfg.boundary_source)
+        return units, {"path": str(path), "applied": 0, "note": "not applied (units are not GAUL 2024)"}
+    ov = pd.read_csv(path, dtype={"note": str}, keep_default_na=True, comment="#")
+    ov.columns = [c.strip() for c in ov.columns]
+    for col in ("gaul2024_gaul0_code", "faostat_code"):
+        if col not in ov:
+            raise ValueError(f"{path}: column {col!r} is missing (needed: gaul2024_gaul0_code, faostat_code)")
+    ov = ov.dropna(how="all")
+    info = {"path": str(path), "sha256": sha256sum(path), "rows": int(len(ov)), "applied": 0,
+            "changes": [], "duplicate_faostat_codes": []}
+    if ov.empty:
+        LOG.info("  FAOSTAT overrides %s: no rows", path.name)
+        return units, info
+    try:
+        ov["gaul2024_gaul0_code"] = ov["gaul2024_gaul0_code"].astype(int)
+        codes = pd.to_numeric(ov["faostat_code"], errors="raise")
+    except (ValueError, TypeError) as err:
+        raise ValueError(f"{path}: gaul2024_gaul0_code and faostat_code must be whole numbers "
+                         f"(faostat_code may be blank): {err}") from None
+    if (codes.dropna() % 1 != 0).any():
+        raise ValueError(f"{path}: faostat_code must be a whole number or blank")
+    ov["faostat_code"] = codes.astype("Int64")
+    dup = ov["gaul2024_gaul0_code"][ov["gaul2024_gaul0_code"].duplicated()].tolist()
+    if dup:
+        raise ValueError(f"{path}: GAUL 2024 code(s) listed more than once: {sorted(set(dup))}")
+    unknown = sorted(set(ov["gaul2024_gaul0_code"]) - set(units[key].astype(int)))
+    if unknown:
+        raise ValueError(f"{path}: GAUL 2024 code(s) not in the boundary layer: {unknown}")
+    pos = pd.Series(np.arange(len(units)), index=units[key].astype(int).values)
+    name_col = cfg.admin0_name_field if cfg.admin0_name_field in units else key
+    for r in ov.itertuples(index=False):
+        i = int(pos[r.gaul2024_gaul0_code])
+        old = units["faostat_code"].iloc[i]
+        new = r.faostat_code
+        units.iloc[i, units.columns.get_loc("faostat_code")] = new
+        units.iloc[i, units.columns.get_loc("faostat_source")] = "override"
+        note = getattr(r, "note", "")
+        units.iloc[i, units.columns.get_loc("faostat_note")] = "" if pd.isna(note) else str(note)
+        info["changes"].append({"gaul2024_gaul0_code": int(r.gaul2024_gaul0_code),
+                                "name": str(units[name_col].iloc[i]),
+                                "from": None if pd.isna(old) else int(old),
+                                "to": None if pd.isna(new) else int(new)})
+    units["faostat_code"] = units["faostat_code"].astype("Int64")
+    info["applied"] = len(info["changes"])
+    fs = units["faostat_code"].dropna()
+    info["duplicate_faostat_codes"] = sorted(int(c) for c in fs[fs.duplicated()].unique())
+    if info["duplicate_faostat_codes"]:
+        LOG.warning("FAOSTAT code(s) now used by more than one unit: %s", info["duplicate_faostat_codes"])
+    LOG.info("  FAOSTAT overrides %s: %d applied; %d of %d units have a FAOSTAT code", path.name,
+             info["applied"], int(units["faostat_code"].notna().sum()), len(units))
+    return units, info
+
+
 def read_giss_csv_set(path) -> dict:
     """{file stem: DataFrame} from a zip or folder of GISS-format CSVs ('._*' ignored)."""
     import io
@@ -2667,6 +2745,12 @@ def write_qc_report(run_dir, cfg, prov, s_struct, s_missing, bnd, n_range, n_nb,
          f"- Boundaries ({cfg.boundary_source}): `{Path(prov['boundaries']['path']).name}`, "
          f"SHA-256 `{prov['boundaries']['sha256'][:16]}...`",
          f"- Border rule: {cfg.border_rule}; latitude weights: {cfg.lat_weights}",
+         "- FAOSTAT codes: " + (f"`{Path(cfg.crosswalk_csv).name}`" if cfg.crosswalk_csv else "none")
+         + (f" + overrides `{Path(prov['faostat_overrides']['path']).name}` "
+            f"({prov['faostat_overrides'].get('applied', 0)} applied"
+            + (f"; codes used twice: {prov['faostat_overrides']['duplicate_faostat_codes']}"
+               if prov['faostat_overrides'].get('duplicate_faostat_codes') else "") + ")"
+            if prov.get("faostat_overrides") else ""),
          ""]
     if prov["gistemp"].get("stale_cache"):
         L += ["**WARNING: download failed; a stale cached GISTEMP file was used.**", ""]
@@ -2804,9 +2888,12 @@ def run(cfg: Config) -> Path:
         bnd, overlaps = qc_boundaries(features, fw, grid, cfg, read_stats)
         level_units = build_units(features, fw, grid, cfg)
     LOG.info("Border rule %s, latitude weights %s", cfg.border_rule, cfg.lat_weights)
+    overrides_info = None
     if "admin0" in level_units:
         u0, w0 = level_units["admin0"]
-        level_units["admin0"] = (attach_crosswalk(u0, cfg.admin0_code_field, cfg), w0)
+        u0, overrides_info = apply_faostat_overrides(attach_crosswalk(u0, cfg.admin0_code_field, cfg),
+                                                     cfg.admin0_code_field, cfg)
+        level_units["admin0"] = (u0, w0)
 
     # --- Step 4: cell-level QC (needed before aggregation for FLAGGED_CELLS) -------
     # One streaming pass over the grid keeps only the target cells in memory.
@@ -2959,6 +3046,7 @@ def run(cfg: Config) -> Path:
             "script_sha256": sha256sum(Path(__file__)), "run_utc": utc_now(),
             "elapsed_s": None, "config": asdict(cfg), "gistemp": g_info,
             "gistemp_attrs": grid.attrs,
+            "faostat_overrides": overrides_info,
             "boundaries": {"path": str(b_path), "source": cfg.boundary_source, "sha256": b_sha,
                            "prj": read_stats.get("prj")},
             "libraries": library_versions()}

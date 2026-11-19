@@ -1,4 +1,4 @@
-# GISTEMP to GAUL pipeline (v0.7.1)
+# GISTEMP to GAUL pipeline (v0.8.0)
 
 Python workflow that turns NASA GISS Surface Temperature Analysis (GISTEMP v4) gridded monthly
 anomalies into country values for the FAOSTAT *Temperature change on land* domain, with
@@ -49,6 +49,7 @@ Outputs go to `outputs/<run_label>/`.
 | `config_default.json` | every setting with its built-in default (reference only) |
 | `crosswalk/crosswalk_gaul2024_units.csv` | GAUL 2024 unit -> FAOSTAT area code (pending FAO review) |
 | `crosswalk/crosswalk_gaul2015_gaul2024_faostat.csv` | GAUL 2015 code -> GAUL 2024 code -> FAOSTAT code (used by `giss_setup`) |
+| `crosswalk/faostat_overrides.csv` | **FAO's decisions on FAOSTAT codes**, applied on top of the proposed codes (see FAOSTAT codes) |
 | `environment.yml`, `requirements.txt` | software environment |
 | `tests/` | `test_synthetic.py`, `test_pipeline.py` |
 | `CHANGELOG.md` | what changed in each version |
@@ -138,6 +139,7 @@ Every setting can be given in a JSON file (`--config`) or on the command line
 | `weights_algorithm` **new** | `scanline` | `scanline` or `point_in_polygon`; same result |
 | `admin0_code_field`, `admin0_name_field`, `iso3_field`, `admin1_*`, `extra_admin0_fields`, `exclude_iso3`, `levels` | GAUL 2024 field names, `["admin0"]` | field names and levels (with `giss_mask`: `gaul2015_code`, `gaul2015_name`, admin0 only) |
 | `crosswalk_csv`, `crosswalk_key` | none, `gaul0_code` (the configs set `crosswalk/crosswalk_gaul2024_units.csv` on `gaul2024_gaul0_code`) | table joined to the units; its `faostat_code` column goes into the outputs |
+| `faostat_overrides_csv` **new** | none (prototype: `crosswalk/faostat_overrides.csv`) | FAO's FAOSTAT code decisions, applied on top of `crosswalk_csv` (GAUL 2024 runs) |
 | **Statistics** | | |
 | `min_valid_coverage` (changed) | 0.0 | values with coverage below this are withheld; 0 = any data |
 | `period_rules` **new** | `giss` | `giss` or `strict` (v0.1: seasons need all 3 months, years all 12) |
@@ -212,6 +214,48 @@ record-high meteorological year; dark grey = no value). Records report the warmi
 flags. Prototype run, 2025: 152 record-high country-months in 98 of 246 countries, 17 countries with
 a record-high meteorological year (Kazakhstan, Kyrgyzstan, Uzbekistan, Bhutan, ...), no record lows.
 
+## FAOSTAT codes: where they come from and how FAO changes them
+
+FAOSTAT codes are **labels only**: they never change a temperature value. Every GAUL 2024 country
+gets its values whether or not it has a FAOSTAT code.
+
+**Today:** GISS delivers one file per GAUL 2015 country (`1.csv`, `148.csv`, ...), and FAO's own
+`mapping.csv` (`ADM0` = GAUL 2015 code, `FS` = FAOSTAT code, `FS = 0` = no FAOSTAT code) tells FAO
+which FAOSTAT area each file belongs to.
+
+**With GAUL 2024**, the codes are carried across in three layers:
+
+| Layer | File | Who writes it |
+|---|---|---|
+| 1. FAO's GAUL 2015 table | `mapping.csv` (input) | FAO |
+| 2. Proposed codes for GAUL 2024 countries | `crosswalk/crosswalk_gaul2024_units.csv` (`faostat_code`, reason in `faostat_rule`) | `crosswalk.py`, by matching GAUL 2015 to GAUL 2024 polygons; rewritten whenever it runs |
+| 3. FAO's decisions | **`crosswalk/faostat_overrides.csv`** | FAO, by hand; never rewritten by any script |
+
+The pipeline reads layer 2 and then applies layer 3 on top, on every run
+(`faostat_overrides_csv` in the config). The result appears as `faostat_code` in the long table,
+the records table and the units table, and in the names of the GISS-format files (`299.csv`, or
+`gaul0_code_<code>.csv` for a country without a code). The units table also says where each code
+came from (`faostat_source`: crosswalk or override) and why (`faostat_note`).
+
+**To change a code, add a row to `crosswalk/faostat_overrides.csv`** (do not edit the crosswalk
+table: `crosswalk.py` would overwrite it):
+
+```
+gaul2024_gaul0_code,gaul2024_name,faostat_code,note
+261,Palestine,299,FAO decision 2026-12: publish under FAOSTAT 299
+293,Curacao,279,FAO decision 2026-12
+340,Aland Islands,,FAO decision 2026-12: no separate FAOSTAT series
+```
+
+(Illustrative rows, not decisions.) Look up the GAUL 2024 code in
+`crosswalk/crosswalk_gaul2024_units.csv`; leave `faostat_code` empty for "no FAOSTAT code"; lines
+starting with `#` are ignored. Then rerun the pipeline. The run stops with a clear message if a
+row cannot be applied (a GAUL code that does not exist, the same country twice, a code that is not
+a number) and warns if two countries end up with the same FAOSTAT code; the QC report and
+`provenance.json` list every override applied. The questions FAO needs to answer are in
+`reports/crosswalk_review.md` (project folder). Overrides apply to GAUL 2024 runs only; the GISS
+setup keeps FAO's GAUL 2015 codes.
+
 ## Quality control
 
 | Check | What it does | Default |
@@ -231,7 +275,8 @@ Flags mark values for review; no check ever changes or removes a value.
 * Today's boundaries are applied to the whole record (also true of the current GISS method).
 * The FAOSTAT codes for GAUL 2024 units come from FAO's GAUL 2015 table through a crosswalk; a
   few cases need FAO's decision (Palestine, Azores and Madeira, US Minor Outlying Islands, the
-  former Netherlands Antilles, Akrotiri, Dekelia, Aland).
+  former Netherlands Antilles, Akrotiri, Dekelia, Aland). FAO records its answers in
+  `crosswalk/faostat_overrides.csv`.
 * The neighbour check is off by default. On this 0.5-degree file it needed re-engineering
   (see below) and its threshold (k = 8) is a judgement call that has not yet been reviewed
   against a sample of flags; switch it on with `qc_neighbor_check = true` to use it.

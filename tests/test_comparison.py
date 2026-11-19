@@ -114,6 +114,13 @@ def test_master_config_writes_valid_configs():
     rec = reconcile.configurations(configure.MASTER)
     assert set(rec) == {"A", "B", "C", "C_legacy", "C_2deg"}
     assert {k: v for k, v in files["configs/A.json"].items() if not k.startswith("_")} == rec["A"]
+    # FAO's overrides apply to the GAUL 2024 runs, not to the GISS-mask runs
+    for name in ("pipeline/configs/prototype.json", "configs/B.json", "configs/C.json"):
+        assert files[name]["faostat_overrides_csv"].endswith("faostat_overrides.csv"), name
+    for name in ("pipeline/configs/giss_setup.json", "configs/A.json"):
+        assert "faostat_overrides_csv" not in files[name], name
+    ov = pd.read_csv(ROOT / "pipeline" / "crosswalk" / "faostat_overrides.csv", comment="#")
+    assert list(ov.columns) == ["gaul2024_gaul0_code", "gaul2024_name", "faostat_code", "note"]
 
 
 def test_master_config_change_propagates():

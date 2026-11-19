@@ -44,6 +44,17 @@ One row per GAUL 2024 country unit (272): where it came from and which FAOSTAT c
 | `faostat_rule` | Why it got that code, or why it got none: 'one_to_one'; 'dominant source merged: review' (Liechtenstein); 'dominant GAUL 2015 unit ... has no FAOSTAT code (FS=0)'; '... is split over several GAUL 2024 units' (Curacao); '... is assigned to another GAUL 2024 unit' (Akrotiri, Dekelia, Aland); 'no GAUL 2015 source'. |
 | `absorbs_faostat_codes` | Other GAUL 2015 units with their own FAOSTAT code that now lie inside this unit; their FAOSTAT series would end (Palestine absorbs 76 Gaza Strip; US Minor Outlying Islands absorbs 111, 139, 242). |
 
+### `pipeline/crosswalk/faostat_overrides.csv`
+
+FAO's decisions on FAOSTAT codes for GAUL 2024 countries, applied by the pipeline on top of the codes in crosswalk_gaul2024_units.csv on every run. Written by hand; no script ever rewrites it. Lines starting with # are comments.
+
+| Column | Meaning |
+|---|---|
+| `gaul2024_gaul0_code` | The GAUL 2024 country (look it up in crosswalk_gaul2024_units.csv). Each country at most once. |
+| `gaul2024_name` | The country name, for readability only. |
+| `faostat_code` | The FAOSTAT area code to use; empty = no FAOSTAT code. |
+| `note` | Who decided, when and why. |
+
 ### `crosswalk_review.md`
 
 The questions for FAO, built from the two tables above: policy cases, units that are not one-to-one, units without a FAOSTAT code, codes that need confirmation, name differences.
@@ -152,6 +163,8 @@ One row per country.
 | `area_km2_full_cell` | Total area of every cell the country touches. |
 | `weight_method` | area_fraction, subgrid_fallback (country smaller than a sample spacing, put in one cell) or giss_mask. |
 | `crosswalk columns` | Everything from the crosswalk table (see crosswalk_gaul2024_units.csv); area_km2_on_grid_crosswalk is the crosswalk's own area estimate. |
+| `faostat_source` | Where the faostat_code comes from: crosswalk (proposed by crosswalk.py), override (faostat_overrides.csv) or empty (no code). |
+| `faostat_note` | The note of the override, if any. |
 
 ### `weights_admin0.csv.gz`
 

@@ -534,6 +534,13 @@ def write_review(cw, rev, cfg, path: Path, checks: list[str]):
          f"Units smaller than {cfg.crosswalk_small_unit_km2:g} km2 on the sample grid are matched by "
          "location instead (a small GAUL 2024 unit inside them or locating back to them; else the unit "
          "containing their centroid; else the nearest unit, distance reported).", "",
+         "## How to record FAO's decisions", "",
+         "The FAOSTAT codes proposed here are in `crosswalk_gaul2024_units.csv` (column `faostat_code`, "
+         "with the reason in `faostat_rule`). To change a code, do not edit that table: add a row to "
+         "`pipeline/crosswalk/faostat_overrides.csv` with the GAUL 2024 code (`gaul2024_gaul0_code`), the "
+         "FAOSTAT code to use (`faostat_code`; leave it empty for no FAOSTAT code) and a `note` saying who "
+         "decided and why. The pipeline applies that file on every run, and `crosswalk.py` never rewrites "
+         "it. The answers to the questions below belong there.", "",
          "## Summary", ""]
     L += [f"- {k}: {v}" for k, v in cw.match_type.value_counts().items()]
     L += ["", "Checks:", ""] + [f"- {c}" for c in checks] + [""]

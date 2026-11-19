@@ -1,4 +1,4 @@
-# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.7.1)
+# FAO GISTEMP-to-GAUL prototype: pipeline and method comparison (v0.8.0)
 
 Work by NASA GISS / Columbia (CCSR) for GISTEMP and FAO on the FAOSTAT *Temperature change on
 land* domain: an updated, documented, reproducible workflow that turns GISTEMP gridded
@@ -21,7 +21,8 @@ fao_gistemp_prototype/
 │   ├── gistemp_to_gaul.py
 │   ├── reproduce_giss_fao.py
 │   ├── configs/prototype.json, configs/giss_setup.json   (written by configure.py)
-│   ├── crosswalk/             FAOSTAT code tables (copied here by crosswalk.py)
+│   ├── crosswalk/             FAOSTAT code tables (copied here by crosswalk.py) and
+│   │                          faostat_overrides.csv (FAO's decisions; never overwritten)
 │   └── tests/                 test_synthetic.py, test_pipeline.py
 ├── crosswalk.py               builds the GAUL 2015 -> GAUL 2024 -> FAOSTAT crosswalk
 ├── reconcile.py               runs configurations A, B, C, ... and compares them
@@ -154,6 +155,16 @@ anything goes to FAO.
   location. Results: 262 one-to-one, 13 merged, 1 split, 0 unmatched.
 * **`reconcile.py`**: runs the configurations and compares them country by country.
 * **`revision_check.py`**: compares two deliveries value by value.
+
+## FAOSTAT codes: how FAO changes them
+
+FAOSTAT codes are labels only; they never change a value. `crosswalk.py` proposes a code for each
+GAUL 2024 country from FAO's GAUL 2015 table (`mapping.csv`) and writes the questions it cannot
+settle to `reports/crosswalk_review.md`. **FAO records its decisions in
+`pipeline/crosswalk/faostat_overrides.csv`**: one row per country to change, with the GAUL 2024
+code, the FAOSTAT code (empty = none) and a note. The pipeline applies that file on top of the
+proposed codes on every run, and no script ever rewrites it, so rebuilding the crosswalk is safe.
+Details and an example: [pipeline/README.md](pipeline/README.md#faostat-codes-where-they-come-from-and-how-fao-changes-them).
 
 ## Reports (`reports/`)
 

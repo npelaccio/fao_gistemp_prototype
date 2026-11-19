@@ -144,7 +144,8 @@ class Md:
             if "eyebrow" in cls:
                 return [f"*{txt}*"]
             if "mono" in cls:
-                return ["`" + self.text(n).strip() + "`"]
+                raw = self.text(n).strip()
+                return ["```\n" + raw + "\n```"] if "\n" in raw else ["`" + raw + "`"]
             return [txt]
         if t == "figcaption":
             return [f"*{self.inline(n).strip()}*"]

@@ -38,6 +38,7 @@
   "lat_weights": "exact_area",
   "crosswalk_csv": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/reports/crosswalk_gaul2024_units.csv",
   "crosswalk_key": "gaul2024_gaul0_code",
+  "faostat_overrides_csv": "/Volumes/Crucial X10/FAO/fao_gistemp_prototype/pipeline/crosswalk/faostat_overrides.csv",
   "giss_csv_key": "faostat",
   "output_start_year": 1880,
   "make_maps": false,

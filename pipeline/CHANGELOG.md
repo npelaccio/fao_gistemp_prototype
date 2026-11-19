@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0 (November 2026)
+
+### Added
+- **FAOSTAT code overrides** (`faostat_overrides_csv`; file `crosswalk/faostat_overrides.csv`):
+  FAO's decisions on the FAOSTAT code of GAUL 2024 countries, applied by the pipeline on top of the
+  codes proposed by `crosswalk.py`. One row per country (`gaul2024_gaul0_code`, `faostat_code`,
+  empty = no code, `note`); `#` lines are comments. `crosswalk.py` never rewrites it. Rows that
+  cannot be applied (unknown or repeated GAUL code, non-numeric code) stop the run with a clear
+  message; a FAOSTAT code used by two countries gives a warning. The units table gains
+  `faostat_source` (crosswalk / override) and `faostat_note`; the QC report and `provenance.json`
+  list the overrides applied. Set for the prototype and reconciliation runs B, C, C_legacy,
+  C_2deg in `config_master.json`; not for the GISS setup (GAUL 2015 codes).
+- `reports/crosswalk_review.md` explains where FAO records its answers.
+
 ## 0.7.1 (November 2026)
 
 ### Changed
