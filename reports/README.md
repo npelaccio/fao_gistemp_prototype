@@ -1,6 +1,6 @@
 # What every report and output file contains
 
-Column-by-column reference for `reports/` (comparison work) and for the pipeline's run outputs. The concepts behind them are explained in `../GUIDE.html`.
+Column-by-column reference for `reports/` (comparison work) and for the pipeline's run outputs. The concepts behind them are explained in [`../GUIDE.md`](../GUIDE.md).
 
 ## Comparison reports (reports/)
 

@@ -5,6 +5,9 @@ land* domain: an updated, documented, reproducible workflow that turns GISTEMP g
 temperature anomalies into country values, and a quantitative comparison of the updated method
 with the current operational GISS method.
 
+**New to the project? Start with [`GUIDE.md`](GUIDE.md)**, a plain-language walk-through of the method,
+the quality checks, the comparison results and every report column.
+
 ## Two parts
 
 | Folder | For whom | What |
@@ -30,8 +33,11 @@ fao_gistemp_prototype/
 ├── reports/                   all results (see reports/README.md for every column)
 ├── tests/test_comparison.py   tests of crosswalk.py and configure.py
 ├── outputs/, cache/           run outputs and caches (not under version control)
-├── GUIDE.html                 plain-language explanation of everything (open in a browser)
-└── tools/clean_mac_metadata.sh   removes macOS ._ files from .git (exFAT drives)
+├── GUIDE.md                   plain-language explanation of everything (reads on GitHub)
+├── GUIDE.html                 the same guide as a styled page (download, open in a browser)
+├── docs/guide_images/         figures of GUIDE.md
+└── tools/                     clean_mac_metadata.sh (macOS ._ files in .git), make_guide_figures.py
+                               and guide_to_markdown.py (regenerate GUIDE.md from GUIDE.html)
 ```
 
 ## Results in one table
@@ -164,4 +170,9 @@ anything goes to FAO.
 | `revision_check_giss_2025_vs_2024*` | GISTEMP's own revisions between the two deliveries |
 
 Every column of every report is explained in [`reports/README.md`](reports/README.md); the
-concepts (QC checks, boundary sources, scanline, configurations) in `GUIDE.html`.
+concepts (QC checks, boundary sources, scanline, configurations) in [`GUIDE.md`](GUIDE.md).
+
+**Start here:** [`GUIDE.md`](GUIDE.md) explains everything in plain language. `GUIDE.html` is the same
+guide as a styled page; GitHub shows it as code, so download it and open it in a browser. After
+editing `GUIDE.html`, regenerate the Markdown version with `python tools/make_guide_figures.py`
+and `python tools/guide_to_markdown.py`.
