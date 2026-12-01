@@ -49,8 +49,8 @@ rules, no coverage threshold):
 | | boundaries | border cells | latitude weights |
 |---|---|---|---|
 | **A** current GISS method | GISS mask `grid_data.npy` (GAUL 2015) | counted in full | GISS formula |
-| **B** | GAUL 2024 polygons | counted in full | GISS formula |
-| **C** prototype | GAUL 2024 polygons | by area fraction | exact cell area |
+| **B** GAUL 2024, all cells | GAUL 2024 polygons | counted in full | GISS formula |
+| **C** GAUL 2024, prorated cells | GAUL 2024 polygons | by area fraction | exact cell area |
 
 | Step | Countries | mean abs metANN diff > 0.05 degC | > 0.1 | > 0.2 | median | max |
 |---|---|---|---|---|---|---|

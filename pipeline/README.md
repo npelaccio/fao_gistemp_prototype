@@ -79,6 +79,8 @@ Outputs go to `outputs/<run_label>/`.
    Extra period: calendar year = mean of all 12 months (all 12 needed). Periods that are not over
    yet (e.g. a year still in progress) are not reported.
 5. **Quality control** (below), then outputs, maps, QC report and provenance record.
+6. **Check for records:** every month, season and year in which a country was warmer (or colder)
+   than in any earlier year, with a map of the latest year (see New records below).
 
 ### The two method choices
 

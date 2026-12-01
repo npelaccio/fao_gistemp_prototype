@@ -17,8 +17,8 @@ What was built, why each piece exists, and how to read every number it produces.
 - [Scanline rasterisation](#scanline-rasterisation)
 - [Averaging and coverage](#averaging-and-coverage)
 - [Seasons and years](#seasons-and-years)
-- [Quality control](#quality-control)
 - [New records](#new-records)
+- [Quality control](#quality-control)
 - [The crosswalk: GAUL 2015 → GAUL 2024 → FAOSTAT](#the-crosswalk-gaul-2015--gaul-2024--faostat)
 - [The reconciliation](#the-reconciliation)
 - [Every report column](#every-report-column)
@@ -77,6 +77,7 @@ For each run, the pipeline's built-in defaults are overridden by `common`, then 
 3. **Average.** For every country and month, a weighted average of its cells that have data.
 4. **Build seasons and years** with GISS's rules for missing months.
 5. **Check and write.** Quality-control flags, the long table, the files in GISS's delivery format, maps, a QC report and a record of exactly what was run.
+6. **Check for records.** List every month, season and year in which a country was warmer (or colder) than in any earlier year, count the records of every year since 1880, and map the latest year's (see [New records](#new-records)).
 
 ## Configurations A, B and C
 
@@ -194,6 +195,26 @@ The task brief's test case, country 2 (Aksai Chin) in 1883:
 
 The pipeline adds a **calendar year** (January to December), which GISS does not produce. It is the mean of all 12 months and needs all 12. Periods not over yet, such as a year in progress, are not reported. For seasons and years, coverage is the mean over their months, a missing month counting 0, so a season built from 2 of 3 months has coverage of at most 0.67. The v0.1 rules (every month required) remain available as `period_rules = strict`.
 
+## New records
+
+Every run lists, for each country, the months, seasons and years that were warmer (or colder) than every earlier year, and draws them on a map. Records report the warming on purpose. The quality checks in the next section do the opposite: the range check is built to find errors, not warming.
+
+- **What counts as a record:** a country value higher than every earlier year of the same period (say, every earlier March), with at least 30 earlier years so that a short series does not set trivial records. Equal values do not count.
+- **Which periods:** all of them in one table: the 12 months, the 4 seasons, the meteorological year (Dec–Nov, GISS's metANN) and the calendar year. Filter on `period_type`.
+- **Which years:** by default the last year with data (the year just delivered); `records_from_year` reports from an earlier year on. A second table counts the records of every year since 1880.
+- **A record year without a record month is possible.** A year is the average of its months: if every month is very warm but none is the warmest ever for that month, the year can still beat every earlier year. In 2025 this happened in Kazakhstan, Pakistan, Ireland, the Isle of Man and Norway, which appear hatched but white on the map.
+- **Records are not errors.** They are reported separately from the QC flags. A value can be both a record and flagged by the range check, which is a reason to look at it closely.
+
+> **2025 in the prototype run**
+>
+> In 2025, **98** of 246 countries set at least one record-high month (152 country-months in all), and **17** had their warmest meteorological year on record, led by Kazakhstan (+3.32 °C, beating 2020 by 0.47 °C) and Kyrgyzstan (+3.04 °C, beating 2022 by 0.39 °C). No country set a record low in any period. 2024 was more extreme: 134 countries had a record-high year and 219 at least one record-high month. Over 2016–2025, on average 51 countries a year set an annual record high and 1 country-month a year set a record low, against 11 and 16 in 1951–2000.
+
+![Map of new country temperature records in 2025](docs/guide_images/map_records_2025.png)
+
+*map_records_2025.png from the prototype run: colour = number of months in 2025 that set a record high for that country; near-white = none; hatched = record-high meteorological year (Dec 2024–Nov 2025); dark grey = no value.*
+
+Files: `records_admin0.csv`, `records_by_year_admin0.csv`, `map_records_<year>.png`, and section 9 of `qc_report.md`. Settings: `records_report` (on), `records_from_year`, `records_min_years` (30), `records_lows` (on).
+
 ## Quality control
 
 Every check **flags** values for a person to look at. None changes or removes a value. The checks work at two levels: individual grid cells, then the country values built from them.
@@ -289,26 +310,6 @@ Two obvious repairs both fail. Comparing with genuinely separate cells while kee
 GISTEMP is recomputed from scratch every year. Late station reports, corrections and homogenisation changes alter past values, so last year's file and this year's differ even for 1890. The revision check compares a new delivery with the previous one, value by value, and lists everything that moved more than 0.1 °C or appeared or disappeared. Set `revision_previous` to last year's zip, or run `revision_check.py`.
 
 Between GISS's own 2024 and 2025 deliveries, **129,861 of 518,511 values (25%)** moved more than 0.1 °C, in 248 of 277 countries. The largest annual-value revisions are 0.9 to 1.2 °C, in early, data-poor years (Bahamas 1.24 °C, Aksai Chin 0.94 °C). Those year-to-year revisions are larger than any change of method in this project, which is useful context when FAO weighs the method change.
-
-## New records
-
-The range check was rebuilt so that it finds errors, not warming. Records are the other side of that: they report the warming on purpose. Every run lists, for each country, the months, seasons and years that were warmer (or colder) than every earlier year, and draws them on a map.
-
-- **What counts as a record:** a country value higher than every earlier year of the same period (say, every earlier March), with at least 30 earlier years so that a short series does not set trivial records. Equal values do not count.
-- **Which periods:** all of them in one table: the 12 months, the 4 seasons, the meteorological year (Dec–Nov, GISS's metANN) and the calendar year. Filter on `period_type`.
-- **Which years:** by default the last year with data (the year just delivered); `records_from_year` reports from an earlier year on. A second table counts the records of every year since 1880.
-- **A record year without a record month is possible.** A year is the average of its months: if every month is very warm but none is the warmest ever for that month, the year can still beat every earlier year. In 2025 this happened in Kazakhstan, Pakistan, Ireland, the Isle of Man and Norway, which appear hatched but white on the map.
-- **Records are not errors.** They are reported separately from the QC flags. A value can be both a record and flagged by the range check, which is a reason to look at it closely.
-
-> **2025 in the prototype run**
->
-> In 2025, **98** of 246 countries set at least one record-high month (152 country-months in all), and **17** had their warmest meteorological year on record, led by Kazakhstan (+3.32 °C, beating 2020 by 0.47 °C) and Kyrgyzstan (+3.04 °C, beating 2022 by 0.39 °C). No country set a record low in any period. 2024 was more extreme: 134 countries had a record-high year and 219 at least one record-high month. Over 2016–2025, on average 51 countries a year set an annual record high and 1 country-month a year set a record low, against 11 and 16 in 1951–2000.
-
-![Map of new country temperature records in 2025](docs/guide_images/map_records_2025.png)
-
-*map_records_2025.png from the prototype run: colour = number of months in 2025 that set a record high for that country; near-white = none; hatched = record-high meteorological year (Dec 2024–Nov 2025); dark grey = no value.*
-
-Files: `records_admin0.csv`, `records_by_year_admin0.csv`, `map_records_<year>.png`, and section 9 of `qc_report.md`. Settings: `records_report` (on), `records_from_year`, `records_min_years` (30), `records_lows` (on).
 
 ## The crosswalk: GAUL 2015 → GAUL 2024 → FAOSTAT
 
